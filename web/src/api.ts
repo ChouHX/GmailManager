@@ -1,6 +1,23 @@
+export type ProviderKey = 'gmail' | 'gmx' | 'mailcom' | 'webde'
+
+export interface Provider {
+  key: ProviderKey
+  label: string
+  short: string
+  host: string
+  port: number
+  passwordLabel: string
+  hint: string
+  count: number
+  imapProxy: string
+}
+
 export interface Account {
   id: number
   email: string
+  provider: ProviderKey | string
+  imapHost: string
+  imapPort: number
   password: string
   totpSecret: string
   appPassword: string
@@ -36,10 +53,13 @@ export interface Stats {
 
 export interface AccountInput {
   email: string
+  provider?: string
   password: string
   totpSecret: string
   appPassword: string
   note: string
+  imapHost?: string
+  imapPort?: number
 }
 
 export interface MessageSummary {
@@ -57,6 +77,8 @@ export interface MessageSummary {
   messageId?: string
   hasAttachment: boolean
   folderLabel: string
+  /** 6-digit verification codes found in the subject / snippet / body. */
+  codes?: string[]
 }
 
 export interface Attachment {
@@ -71,6 +93,7 @@ export interface MessageDetail extends MessageSummary {
   html: string
   rawHtml: boolean
   attachments: Attachment[] | null
+  codes?: string[]
 }
 
 export interface FetchResult {
@@ -81,6 +104,8 @@ export interface FetchResult {
   messages: MessageSummary[] | null
   fetchedAt: number
   durationMs: number
+  provider?: string
+  host?: string
 }
 
 export interface FetchLink {
@@ -98,7 +123,7 @@ export interface ImportResult {
   updated: number
   skipped: number
   failed: number
-  rows: { email: string; status: string; message: string }[]
+  rows: { email: string; provider?: string; status: string; message: string }[]
 }
 
 export class ApiError extends Error {
@@ -146,23 +171,36 @@ export const api = {
 
   stats: () => request<Stats>('/api/stats'),
 
-  listAccounts: (page: number, pageSize: number, q: string) =>
-    request<AccountPage>(`/api/accounts?page=${page}&pageSize=${pageSize}&q=${encodeURIComponent(q)}`),
+  listAccounts: (page: number, pageSize: number, q: string, provider?: string) =>
+    request<AccountPage>(
+      `/api/accounts?page=${page}&pageSize=${pageSize}&q=${encodeURIComponent(q)}` +
+        (provider ? `&provider=${encodeURIComponent(provider)}` : ''),
+    ),
   createAccount: (input: AccountInput) => request<{ id: number }>('/api/accounts', json(input)),
   updateAccount: (id: number, input: AccountInput) =>
     request<{ ok: boolean }>(`/api/accounts/${id}`, { ...json(input), method: 'PUT' }),
   deleteAccount: (id: number) => request<{ ok: boolean }>(`/api/accounts/${id}`, { method: 'DELETE' }),
   deleteAccounts: (ids: number[]) => request<{ deleted: number }>('/api/accounts/batch-delete', json({ ids })),
   /** Wipes the whole account pool (accounts, share links and watch tasks). */
-  clearAccounts: (confirm: string) =>
-    request<{ deleted: number }>('/api/accounts/clear', json({ confirm })),
-  importAccounts: (content: string, overwrite: boolean) =>
-    request<ImportResult>('/api/accounts/import', json({ content, overwrite })),
+  clearAccounts: (confirm: string, provider?: string) =>
+    request<{ deleted: number }>('/api/accounts/clear', json({ confirm, provider })),
+  importAccounts: (content: string, overwrite: boolean, provider?: string) =>
+    request<ImportResult>('/api/accounts/import', json({ content, overwrite, provider })),
+  providers: () => request<{ items: Provider[] }>('/api/providers'),
   exportUrl: (ids?: number[]) =>
     ids && ids.length ? `/api/accounts/export?ids=${ids.join(',')}` : '/api/accounts/export',
   verifyAccount: (id: number) =>
     request<{ ok: boolean; message: string }>(`/api/accounts/${id}/verify`, { method: 'POST' }),
   totp: (id: number) => request<{ code: string; remaining: number; period: number }>(`/api/accounts/${id}/totp`),
+  /** Decrypted credential of one account, used for copy / reveal on demand. */
+  secret: (id: number) =>
+    request<{
+      email: string
+      provider: string
+      password: string
+      appPassword: string
+      primary: string
+    }>(`/api/accounts/${id}/secret`),
 
   accountLink: (id: number) => request<FetchLink>(`/api/accounts/${id}/link`),
   revokeLink: (id: number) =>

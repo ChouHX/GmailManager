@@ -1,0 +1,387 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"gmailmanager/internal/config"
+	"gmailmanager/internal/imapx"
+	"gmailmanager/internal/imapx/imaptest"
+	"gmailmanager/internal/provider"
+	"gmailmanager/internal/secret"
+	"gmailmanager/internal/store"
+)
+
+// TestProviderImportExport covers the `账号----密码` layout used by GMX /
+// mail.com / web.de, and the mixed export that keeps Gmail rows intact.
+func TestProviderImportExport(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	content := strings.Join([]string{
+		"someone@gmx.net----gmxpass",
+		"someone@gmx.us----gmxus!pass",
+		"someone@mail.com----mailpass",
+		"someone@web.de----webdepass",
+		"someone@gmail.com----mainpass----JBSWY3DPEHPK3PXP----apppass",
+		"# comment line",
+		"not-a-line",
+	}, "\n")
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": content, "overwrite": false,
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created, Updated, Skipped, Failed int
+		Rows                              []struct {
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+			Status   string `json:"status"`
+			Message  string `json:"message"`
+		}
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 5 || res.Failed != 1 {
+		t.Fatalf("import summary: %s", body)
+	}
+
+	wantProviders := map[string]string{
+		"someone@gmx.net":   "gmx",
+		"someone@gmx.us":    "gmx",
+		"someone@mail.com":  "mailcom",
+		"someone@web.de":    "webde",
+		"someone@gmail.com": "gmail",
+	}
+	for _, row := range res.Rows {
+		if want, ok := wantProviders[row.Email]; ok && row.Provider != want {
+			t.Errorf("%s provider = %q, want %q", row.Email, row.Provider, want)
+		}
+	}
+
+	// Per-provider listing (the account page tabs).
+	code, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10&provider=gmx", nil)
+	if code != 200 {
+		t.Fatalf("list gmx: %d %s", code, body)
+	}
+	var page struct {
+		Total int `json:"total"`
+		Items []struct {
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(body, &page)
+	if page.Total != 2 {
+		t.Fatalf("gmx total = %d: %s", page.Total, body)
+	}
+	for _, it := range page.Items {
+		if it.Provider != "gmx" {
+			t.Errorf("unexpected provider %q in gmx tab", it.Provider)
+		}
+	}
+
+	// Provider catalogue exposes counts.
+	code, body = e.do(t, "GET", "/api/providers", nil)
+	if code != 200 {
+		t.Fatalf("providers: %d %s", code, body)
+	}
+	var cat struct {
+		Items []struct {
+			Key   string `json:"key"`
+			Count int    `json:"count"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(body, &cat)
+	counts := map[string]int{}
+	for _, it := range cat.Items {
+		counts[it.Key] = it.Count
+	}
+	if counts["gmx"] != 2 || counts["mailcom"] != 1 || counts["webde"] != 1 || counts["gmail"] != 1 {
+		t.Fatalf("provider counts = %#v (%s)", counts, body)
+	}
+
+	// Export: non-Gmail rows carry the account password, Gmail keeps 4 columns.
+	code, body = e.do(t, "GET", "/api/accounts/export", nil)
+	if code != 200 {
+		t.Fatalf("export: %d %s", code, body)
+	}
+	text := string(body)
+	for _, want := range []string{
+		"someone@gmx.net----gmxpass",
+		"someone@gmx.us----gmxus!pass",
+		"someone@mail.com----mailpass",
+		"someone@web.de----webdepass",
+		"someone@gmail.com----mainpass----JBSWY3DPEHPK3PXP----apppass",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("export missing %q:\n%s", want, text)
+		}
+	}
+	// A re-import of the export must not fail.
+	code, body = e.do(t, "POST", "/api/accounts/import", map[string]any{"content": text, "overwrite": true})
+	_ = json.Unmarshal(body, &res)
+	if code != 200 || res.Failed != 0 || res.Updated != 5 {
+		t.Fatalf("round trip import: %d %s", code, body)
+	}
+}
+
+// TestImportForcedProvider makes sure the tab's provider wins over detection
+// and that the expected column layout is enforced.
+func TestImportForcedProvider(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "unusual-domain@example.org----secret", "provider": "mailcom",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created int `json:"created"`
+		Rows    []struct {
+			Provider string `json:"provider"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 1 || res.Rows[0].Provider != "mailcom" {
+		t.Fatalf("forced provider ignored: %s", body)
+	}
+
+	// Gmail tab accepts a two-column row but flags the missing app password.
+	code, body = e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "other@gmail.com----onlypass", "provider": "gmail",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var gmailRes struct {
+		Created int `json:"created"`
+		Rows    []struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &gmailRes)
+	if gmailRes.Created != 1 || !strings.Contains(gmailRes.Rows[0].Message, "缺少应用专用密码") {
+		t.Fatalf("gmail two-column import should be flagged: %s", body)
+	}
+
+	// Unknown domain without a forced provider is kept as a Gmail row and
+	// flagged, so nothing is silently dropped.
+	code, body = e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "mystery@example.org----pw",
+	})
+	var unk struct {
+		Created int `json:"created"`
+		Rows    []struct {
+			Provider string `json:"provider"`
+			Message  string `json:"message"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &unk)
+	if code != 200 || unk.Created != 1 || unk.Rows[0].Provider != "gmail" {
+		t.Fatalf("unknown domain should import as gmail: %d %s", code, body)
+	}
+	if !strings.Contains(unk.Rows[0].Message, "缺少应用专用密码") {
+		t.Fatalf("missing app password should be flagged: %s", body)
+	}
+}
+
+// TestProviderAccountFetch proves that a GMX account logs in with its account
+// password (not the app password column) against a German-style server.
+func TestProviderAccountFetch(t *testing.T) {
+	imapSrv, err := imaptest.Start("someone@gmx.net", "gmxpass", imaptest.GenericBoxes())
+	if err != nil {
+		t.Fatalf("start imap: %v", err)
+	}
+	t.Cleanup(func() { _ = imapSrv.Close() })
+
+	e := newProviderIMAPEnv(t, imapSrv)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts", map[string]any{
+		"email": "someone@gmx.net", "password": "gmxpass", "provider": "gmx",
+		"imapHost": imapSrv.Host, "imapPort": imapSrv.Port,
+	})
+	if code != 201 {
+		t.Fatalf("create: %d %s", code, body)
+	}
+
+	code, body = e.do(t, "GET", "/api/fetch/1?limit=10", nil)
+	if code != 200 {
+		t.Fatalf("fetch: %d %s", code, body)
+	}
+	var res imapx.FetchResult
+	_ = json.Unmarshal(body, &res)
+	if !res.OK {
+		t.Fatalf("fetch failed: %s", body)
+	}
+	if res.Provider != "gmx" {
+		t.Errorf("provider = %q", res.Provider)
+	}
+	if len(res.Messages) != 4 {
+		t.Fatalf("expected 4 messages, got %d: %s", len(res.Messages), body)
+	}
+	labels := map[string]bool{}
+	for _, m := range res.Messages {
+		labels[m.FolderLabel] = true
+	}
+	for _, want := range []string{"收件箱", "垃圾邮件", "已删除"} {
+		if !labels[want] {
+			t.Errorf("missing folder %q in %s", want, body)
+		}
+	}
+
+	// Verify endpoint uses the same credentials.
+	code, body = e.do(t, "POST", "/api/accounts/1/verify", nil)
+	if code != 200 {
+		t.Fatalf("verify: %d %s", code, body)
+	}
+	var vres struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &vres)
+	if !vres.OK {
+		t.Fatalf("verify failed: %s", body)
+	}
+
+	// The fetched code is exposed to the UI.
+	code, body = e.do(t, "GET", "/api/fetch/1?limit=10&folder=inbox", nil)
+	_ = json.Unmarshal(body, &res)
+	found := false
+	for _, m := range res.Messages {
+		for _, c := range m.Codes {
+			if c == "483920" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("verification code not extracted: %s", body)
+	}
+}
+
+// TestProviderAccountRequiresPassword checks provider-specific validation.
+func TestProviderAccountRequiresPassword(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts", map[string]any{
+		"email": "someone@gmx.net", "provider": "gmx",
+	})
+	if code != 400 || !strings.Contains(string(body), "请填写账号密码") {
+		t.Fatalf("gmx without password: %d %s", code, body)
+	}
+
+	code, body = e.do(t, "POST", "/api/accounts", map[string]any{
+		"email": "someone@gmail.com", "provider": "gmail", "password": "pw",
+	})
+	if code != 400 || !strings.Contains(string(body), "请填写应用专用密码") {
+		t.Fatalf("gmail without app password: %d %s", code, body)
+	}
+
+	// Detection from the domain, no explicit provider.
+	code, body = e.do(t, "POST", "/api/accounts", map[string]any{
+		"email": "someone@mail.com", "password": "pw",
+	})
+	if code != 201 {
+		t.Fatalf("mail.com detected create: %d %s", code, body)
+	}
+	acc, err := e.store.Get(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.Key(acc.Provider) != provider.MailCom {
+		t.Fatalf("stored provider = %q", acc.Provider)
+	}
+}
+
+// newProviderIMAPEnv boots the API against an already started IMAP server,
+// reusing the same configuration as newIMAPEnv but without fixed accounts.
+func newProviderIMAPEnv(t *testing.T, imapSrv *imaptest.Server) *testEnv {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Config{
+		Addr:             ":0",
+		DataDir:          dir,
+		DBPath:           filepath.Join(dir, "test.db"),
+		AdminUser:        "admin",
+		AdminPassword:    "secret-pass",
+		SessionTTL:       time.Hour,
+		IMAPHost:         imapSrv.Host,
+		IMAPPort:         imapSrv.Port,
+		FetchConcurrency: 3,
+		FetchTimeout:     10 * time.Second,
+		FetchLimit:       10,
+		PlaintextIMAP:    true,
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	box, err := secret.New("test-secret", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiServer := New(cfg, st, box, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("spa"))
+	}), BuildInfo{Version: "test", Commit: "test"})
+	srv := httptestServer(t, apiServer.Handler())
+	return &testEnv{srv: srv, client: newClient(newJar()), store: st, cfg: cfg}
+}
+
+// TestRevealSecret proves the copy buttons can obtain the plaintext credential
+// (list responses only carry masks).
+func TestRevealSecret(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "someone@gmx.net----gmxpass\nsomeone@gmail.com----pw----SECRET----apppass",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+
+	// List responses are masked.
+	_, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10", nil)
+	if strings.Contains(string(body), "gmxpass") || strings.Contains(string(body), "apppass") {
+		t.Fatalf("list leaked a secret: %s", body)
+	}
+
+	var page struct {
+		Items []struct {
+			ID       int64  `json:"id"`
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(body, &page)
+	for _, it := range page.Items {
+		code, body = e.do(t, "GET", "/api/accounts/"+strconv.FormatInt(it.ID, 10)+"/secret", nil)
+		if code != 200 {
+			t.Fatalf("secret: %d %s", code, body)
+		}
+		var sec struct {
+			Primary string `json:"primary"`
+		}
+		_ = json.Unmarshal(body, &sec)
+		want := "gmxpass"
+		if it.Provider == "gmail" {
+			want = "apppass"
+		}
+		if sec.Primary != want {
+			t.Errorf("%s primary = %q, want %q", it.Email, sec.Primary, want)
+		}
+	}
+}

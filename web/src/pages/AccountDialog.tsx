@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Copy, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from 'lucide-react'
-import { api, ApiError, type Account, type AccountInput } from '../api'
+import { api, ApiError, type Account, type AccountInput, type Provider } from '../api'
 import { useToast } from '../components/ToastProvider'
 import { copyText } from '../utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Badge } from '@/components/ui/badge'
 import {
   Dialog,
   DialogContent,
@@ -15,17 +16,34 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
-const EMPTY: AccountInput = { email: '', password: '', totpSecret: '', appPassword: '', note: '' }
+const EMPTY: AccountInput = {
+  email: '',
+  password: '',
+  totpSecret: '',
+  appPassword: '',
+  note: '',
+  imapHost: '',
+  imapPort: 0,
+}
 const MASK = '••••••••'
+
+const PROVIDER_LABELS: Record<string, string> = {
+  gmail: 'Gmail',
+  gmx: 'GMX',
+  mailcom: 'Mail.com',
+  webde: 'WEB.DE',
+}
 
 interface AccountDialogProps {
   open: boolean
   account: Account | null
+  /** Provider of the tab the dialog was opened from. */
+  provider: Provider | null
   onClose: () => void
   onSaved: () => void
 }
 
-export function AccountDialog({ open, account, onClose, onSaved }: AccountDialogProps) {
+export function AccountDialog({ open, account, provider, onClose, onSaved }: AccountDialogProps) {
   const { toast } = useToast()
   const [form, setForm] = useState<AccountInput>(EMPTY)
   const [show, setShow] = useState({ password: false, totp: false, app: false })
@@ -37,30 +55,47 @@ export function AccountDialog({ open, account, onClose, onSaved }: AccountDialog
   })
 
   const editing = Boolean(account)
+  // The provider decides which credential field is required.
+  const providerKey = account?.provider ?? provider?.key ?? 'gmail'
+  const isGmail = providerKey === 'gmail'
+  const [showAdvanced, setShowAdvanced] = useState(false)
 
   useEffect(() => {
     if (!open) return
     setError('')
+    setShowAdvanced(false)
     setVerify({ state: 'idle', message: '' })
     setShow({ password: false, totp: false, app: false })
     if (account) {
       setForm({
         email: account.email,
+        provider: account.provider,
         password: account.hasPassword ? MASK : '',
         totpSecret: account.hasTotp ? MASK : '',
         appPassword: account.hasAppPassword ? MASK : '',
         note: account.note,
+        imapHost: account.imapHost ?? '',
+        imapPort: account.imapPort ?? 0,
       })
+      setShowAdvanced(Boolean(account.imapHost))
     } else {
-      setForm(EMPTY)
+      setForm({ ...EMPTY, provider: provider?.key ?? 'gmail' })
     }
-  }, [open, account])
+  }, [open, account, provider])
 
   const set = (key: keyof AccountInput) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm((prev) => ({ ...prev, [key]: e.target.value }))
 
   const emailValid = useMemo(() => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email.trim()), [form.email])
-  const canSave = emailValid && (editing || form.appPassword.trim().length > 0)
+  // Gmail needs the app password on creation; the other providers need the
+  // account password. When editing, an already stored value is enough.
+  const hasCredential = isGmail
+    ? Boolean(form.appPassword.trim() && form.appPassword !== MASK)
+    : Boolean(
+        (form.password.trim() && form.password !== MASK) ||
+          (form.appPassword.trim() && form.appPassword !== MASK),
+      )
+  const canSave = emailValid && (editing || hasCredential)
 
   const submit = async () => {
     setBusy(true)
@@ -105,11 +140,27 @@ export function AccountDialog({ open, account, onClose, onSaved }: AccountDialog
         <DialogHeader>
           <DialogTitle>{editing ? '编辑账号' : '新增账号'}</DialogTitle>
           <DialogDescription>
-            {editing ? '留空或保持掩码表示不修改对应字段' : '填写 Gmail 账号与应用专用密码'}
+            {editing
+              ? '留空或保持掩码表示不修改对应字段'
+              : isGmail
+                ? '填写 Gmail 账号与应用专用密码'
+                : `填写 ${provider?.label ?? providerKey} 账号与密码`}
           </DialogDescription>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+          <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5">
+            <span className="text-[10px] text-muted-foreground">服务商</span>
+            <Badge variant="outline" className="text-[10px]">
+              {account?.provider
+                ? (PROVIDER_LABELS[account.provider] ?? account.provider)
+                : (provider?.label ?? providerKey)}
+            </Badge>
+            <span className="min-w-0 flex-1 truncate text-right font-mono text-[9.5px] text-muted-foreground/80">
+              {isGmail ? 'imap.gmail.com' : (provider?.host ?? '')}
+            </span>
+          </div>
+
           <div className="space-y-1">
             <Label htmlFor="email" className="text-[11px] text-muted-foreground">
               邮箱地址
@@ -118,7 +169,7 @@ export function AccountDialog({ open, account, onClose, onSaved }: AccountDialog
               id="email"
               value={form.email}
               onChange={set('email')}
-              placeholder="example@gmail.com"
+              placeholder={isGmail ? 'example@gmail.com' : 'example@gmx.net'}
               disabled={busy}
               aria-invalid={Boolean(form.email) && !emailValid}
             />
@@ -130,14 +181,22 @@ export function AccountDialog({ open, account, onClose, onSaved }: AccountDialog
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <SecretField
               id="password"
-              label="账号密码"
+              label={isGmail ? '账号密码' : '账号密码（IMAP 登录用）'}
               value={form.password}
               onChange={set('password')}
               visible={show.password}
               onToggle={() => setShow((s) => ({ ...s, password: !s.password }))}
               onCopy={() => copy(form.password, '密码')}
               disabled={busy}
-              hint={editing ? '保持掩码则不修改' : '可选'}
+              hint={
+                isGmail
+                  ? editing
+                    ? '保持掩码则不修改'
+                    : '可选'
+                  : editing
+                    ? '保持掩码则不修改'
+                    : 'IMAP 取件必需'
+              }
             />
             <SecretField
               id="totp"
@@ -162,11 +221,49 @@ export function AccountDialog({ open, account, onClose, onSaved }: AccountDialog
             onCopy={() => copy(form.appPassword, '应用专用密码')}
             disabled={busy}
             hint={
-              editing
-                ? '保持掩码则不修改；16 位，空格会被自动移除'
-                : 'Google 账号 16 位应用专用密码，IMAP 取件必需'
+              isGmail
+                ? editing
+                  ? '保持掩码则不修改；16 位，空格会被自动移除'
+                  : 'Google 账号 16 位应用专用密码，IMAP 取件必需'
+                : '该类邮箱通常无需应用专用密码，可留空'
             }
           />
+
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="text-[10.5px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+            >
+              {showAdvanced ? '收起自定义 IMAP 服务器' : '自定义 IMAP 服务器（可选）'}
+            </button>
+            {showAdvanced && (
+              <div className="grid grid-cols-3 gap-2">
+                <Input
+                  id="imapHost"
+                  value={form.imapHost ?? ''}
+                  onChange={set('imapHost')}
+                  placeholder={isGmail ? 'imap.gmail.com' : (provider?.host ?? 'imap.example.com')}
+                  disabled={busy}
+                  className="col-span-2 font-mono text-[11.5px]"
+                />
+                <Input
+                  id="imapPort"
+                  value={form.imapPort ? String(form.imapPort) : ''}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, imapPort: Number(e.target.value) || 0 }))
+                  }
+                  placeholder="993"
+                  inputMode="numeric"
+                  disabled={busy}
+                  className="font-mono text-[11.5px]"
+                />
+                <p className="col-span-3 text-[10px] text-muted-foreground/80">
+                  留空则使用服务商默认地址；GMX 会按域名自动在 imap.gmx.net / imap.gmx.com 之间选择。
+                </p>
+              </div>
+            )}
+          </div>
 
           <div className="space-y-1">
             <Label htmlFor="note" className="text-[11px] text-muted-foreground">

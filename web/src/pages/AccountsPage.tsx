@@ -18,7 +18,14 @@ import {
   ExternalLink,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { api, ApiError, type Account, type ImportResult } from '../api'
+import {
+  api,
+  ApiError,
+  type Account,
+  type ImportResult,
+  type Provider,
+  type ProviderKey,
+} from '../api'
 import { useToast } from '../components/ToastProvider'
 import { PageHeader, EmptyState } from '../components/PageHeader'
 import { AccountDialog } from './AccountDialog'
@@ -31,6 +38,7 @@ import { Switch } from '@/components/ui/switch'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Separator } from '@/components/ui/separator'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Pagination } from '@/components/ui/pagination'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
@@ -55,6 +63,13 @@ const PAGE_SIZE = 10
 
 /** Confirmation phrase required by the backend for the destructive clear. */
 const CLEAR_PHRASE = '清空'
+
+/** Import layout expected by a provider tab. */
+export function formatFor(key: string): string {
+  return key === 'gmail'
+    ? '邮箱----密码----2FA密钥----应用专用密码'
+    : '邮箱----密码'
+}
 
 export function AccountsPage() {
   const { toast } = useToast()
@@ -81,7 +96,32 @@ export function AccountsPage() {
   const [totpFor, setTotpFor] = useState<Account | null>(null)
   const [totp, setTotp] = useState<{ code: string; remaining: number } | null>(null)
 
+  // Provider tabs: the account pool is split per mail service.
+  const [providers, setProviders] = useState<Provider[]>([])
+  const [activeProvider, setActiveProvider] = useState<ProviderKey>('gmail')
+  const [activeTotals, setActiveTotals] = useState<Record<string, number>>({})
+
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const current = providers.find((p) => p.key === activeProvider) ?? null
+  const totalAll = providers.reduce((sum, p) => sum + (activeTotals[p.key] ?? 0), 0)
+
+  /** Loads the provider catalogue (also refreshes the per-tab counters). */
+  const loadProviders = async (keepActive = true) => {
+    try {
+      const res = await api.providers()
+      const items = res.items ?? []
+      setProviders(items)
+      const counts: Record<string, number> = {}
+      for (const p of items) counts[p.key] = p.count ?? 0
+      setActiveTotals(counts)
+      if (!keepActive || !items.some((p) => p.key === activeProvider)) {
+        const first = items.find((p) => (counts[p.key] ?? 0) > 0) ?? items[0]
+        if (first) setActiveProvider(first.key)
+      }
+    } catch {
+      /* the tabs simply stay empty; the account list still works */
+    }
+  }
 
   // Only the newest request may write state: a slow response for page 1 must
   // never overwrite page 2 (that looked like "pagination does nothing").
@@ -92,7 +132,7 @@ export function AccountsPage() {
     if (!opts?.silent) setLoading(true)
     setError('')
     try {
-      const res = await api.listAccounts(page, PAGE_SIZE, query)
+      const res = await api.listAccounts(page, PAGE_SIZE, query, activeProvider)
       if (seq !== loadSeq.current) return
       setRows(res.items ?? [])
       setTotal(res.total)
@@ -106,9 +146,22 @@ export function AccountsPage() {
   }
 
   useEffect(() => {
+    void loadProviders()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  useEffect(() => {
     void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, query])
+  }, [page, query, activeProvider])
+
+  // Switching tabs resets pagination and the selection of the previous tab.
+  const switchProvider = (key: string) => {
+    if (key === activeProvider) return
+    setActiveProvider(key as ProviderKey)
+    setPage(1)
+    setSelected([])
+  }
 
   // Debounced search. Only reacts to real typing: on mount it must not reset
   // the page, otherwise a quick "next page" click gets undone 350ms later.
@@ -160,6 +213,7 @@ export function AccountsPage() {
       setDeleteTarget(null)
       if (rows.length === 1 && page > 1) setPage(page - 1)
       else void load({ silent: true })
+      void loadProviders()
     } catch (err) {
       toast(err instanceof ApiError ? err.message : '删除失败', 'error')
     }
@@ -173,12 +227,13 @@ export function AccountsPage() {
       setBulkDelete(false)
       setPage(1)
       void load({ silent: true })
+      void loadProviders()
     } catch (err) {
       toast(err instanceof ApiError ? err.message : '批量删除失败', 'error')
     }
   }
 
-  /** Wipes every account, share link and watch task. */
+  /** Wipes the accounts of the active provider (and their links / watches). */
   const handleClearPool = async () => {
     if (clearInput.trim() !== CLEAR_PHRASE) {
       toast(`请输入「${CLEAR_PHRASE}」以确认`, 'warning')
@@ -186,13 +241,18 @@ export function AccountsPage() {
     }
     setClearBusy(true)
     try {
-      const res = await api.clearAccounts(CLEAR_PHRASE)
-      toast(res.deleted ? `号池已清空，共删除 ${res.deleted} 个账号` : '号池已经是空的', 'success')
+      const res = await api.clearAccounts(CLEAR_PHRASE, activeProvider)
+      const label = current?.label ?? activeProvider
+      toast(
+        res.deleted ? `${label} 号池已清空，共删除 ${res.deleted} 个账号` : `${label} 号池已经是空的`,
+        'success',
+      )
       setClearOpen(false)
       setClearInput('')
       setSelected([])
       setPage(1)
       void load({ silent: true })
+      void loadProviders()
     } catch (err) {
       toast(err instanceof ApiError ? err.message : '清空失败', 'error')
     } finally {
@@ -203,6 +263,24 @@ export function AccountsPage() {
   const copyValue = async (value: string, label: string) => {
     const ok = await copyText(value)
     toast(ok ? `${label} 已复制` : '复制失败', ok ? 'success' : 'error')
+  }
+
+  /**
+   * Copies a credential straight from the server. List responses only carry
+   * masks, so the plaintext must be requested explicitly.
+   */
+  const copySecretOf = async (row: Account, field: 'password' | 'appPassword' | 'primary') => {
+    try {
+      const s = await api.secret(row.id)
+      const value = s[field] || ''
+      if (!value) {
+        toast('该字段未设置', 'warning')
+        return
+      }
+      await copyValue(value, field === 'appPassword' ? '应用密码' : field === 'password' ? '密码' : '取件密码')
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '获取密码失败', 'error')
+    }
   }
 
   const exportSelected = () => {
@@ -263,8 +341,19 @@ export function AccountsPage() {
     <div className="space-y-3">
       <PageHeader
         title="账号管理"
-        subtitle="账号格式：邮箱----密码----2FA密钥----应用专用密码"
-        meta={<Badge variant="muted">{total} 条</Badge>}
+        subtitle={
+          current
+            ? `${current.hint} 导入格式：${formatFor(current.key)}`
+            : '按服务商分标签管理账号'
+        }
+        meta={
+          <>
+            <Badge variant="muted">
+              {current?.label ?? ''} {total} 条
+            </Badge>
+            {totalAll !== total && <Badge variant="outline">全部 {totalAll} 条</Badge>}
+          </>
+        }
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => setImportOpen(true)}>
@@ -310,6 +399,27 @@ export function AccountsPage() {
           </>
         }
       />
+
+      {/* Provider tabs: one account pool per mail service. */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Tabs value={activeProvider} onValueChange={switchProvider}>
+          <TabsList className="flex-wrap">
+            {providers.map((p) => (
+              <TabsTrigger key={p.key} value={p.key}>
+                {p.label}
+                <span className="ml-1 rounded bg-background/70 px-1 text-[9.5px] tabular-nums text-muted-foreground">
+                  {activeTotals[p.key] ?? 0}
+                </span>
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+        {current?.imapProxy ? (
+          <Badge variant="outline" className="font-mono text-[9.5px]">
+            proxy {current.imapProxy}
+          </Badge>
+        ) : null}
+      </div>
 
       <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
         <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
@@ -410,16 +520,16 @@ export function AccountsPage() {
                   )}
                   <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-[10.5px]">
                     <MobileField label="账号密码">
-                      <SecretCell value={row.password} onCopy={() => void copyValue(row.password, '密码')} />
+                      <SecretCell value={row.password} onCopy={() => void copySecretOf(row, 'password')} />
                     </MobileField>
-                    <MobileField label="应用密码">
+                    <MobileField label={row.provider === 'gmail' ? '应用密码' : '取件密码'}>
                       <SecretCell
-                        value={row.appPassword}
-                        onCopy={() => void copyValue(row.appPassword, '应用密码')}
+                        value={row.provider === 'gmail' ? row.appPassword : row.password}
+                        onCopy={() => void copySecretOf(row, 'primary')}
                       />
                     </MobileField>
                     <MobileField label="2FA">
-                      {row.hasTotp ? (
+                      {row.provider === 'gmail' && row.hasTotp ? (
                         <button
                           type="button"
                           onClick={() => {
@@ -432,7 +542,9 @@ export function AccountsPage() {
                           查看
                         </button>
                       ) : (
-                        <span className="text-muted-foreground/70">未配置</span>
+                        <span className="text-muted-foreground/70">
+                          {row.provider === 'gmail' ? '未配置' : '—'}
+                        </span>
                       )}
                     </MobileField>
                     <MobileField label="最近取件">
@@ -479,7 +591,7 @@ export function AccountsPage() {
               <TableHead className="w-[210px]">邮箱</TableHead>
               <TableHead className="w-[130px]">账号密码</TableHead>
               <TableHead className="w-[116px]">2FA 密钥</TableHead>
-              <TableHead className="w-[130px]">应用密码</TableHead>
+              <TableHead className="w-[130px]">取件密码</TableHead>
               <TableHead className="w-[142px]">最近取件</TableHead>
               <TableHead className="w-[146px]">状态</TableHead>
               <TableHead className="w-[76px] text-right">操作</TableHead>
@@ -530,10 +642,12 @@ export function AccountsPage() {
                   )}
                 </TableCell>
                 <TableCell>
-                  <SecretCell value={row.password} onCopy={() => void copyValue(row.password, '密码')} />
+                  <SecretCell value={row.password} onCopy={() => void copySecretOf(row, 'password')} />
                 </TableCell>
                 <TableCell>
-                  {row.hasTotp ? (
+                  {row.provider !== 'gmail' ? (
+                    <span className="text-[11px] text-muted-foreground/50">—</span>
+                  ) : row.hasTotp ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -551,8 +665,8 @@ export function AccountsPage() {
                 </TableCell>
                 <TableCell>
                   <SecretCell
-                    value={row.appPassword}
-                    onCopy={() => void copyValue(row.appPassword, '应用密码')}
+                    value={row.provider === 'gmail' ? row.appPassword : row.password}
+                    onCopy={() => void copySecretOf(row, 'primary')}
                   />
                 </TableCell>
                 <TableCell>
@@ -599,16 +713,22 @@ export function AccountsPage() {
       <AccountDialog
         open={dialogOpen}
         account={editing}
+        provider={current}
         onClose={() => setDialogOpen(false)}
-        onSaved={() => void load({ silent: true })}
+        onSaved={() => {
+          void load({ silent: true })
+          void loadProviders()
+        }}
       />
 
       <ImportDialog
         open={importOpen}
+        provider={current}
         onClose={() => setImportOpen(false)}
         onDone={() => {
           setPage(1)
           void load({ silent: true })
+          void loadProviders()
         }}
       />
 
@@ -645,11 +765,12 @@ export function AccountsPage() {
       >
         <DialogContent className="sm:max-w-md" showCloseButton={!clearBusy}>
           <DialogHeader>
-            <DialogTitle className="text-destructive">清空号池</DialogTitle>
+            <DialogTitle className="text-destructive">清空 {current?.label ?? ''} 号池</DialogTitle>
             <DialogDescription asChild>
               <div className="space-y-2 text-[11.5px] leading-relaxed text-muted-foreground">
                 <p>
-                  将删除全部 <strong className="text-foreground">{total}</strong> 个账号，同时清理它们的
+                  将删除 <strong className="text-foreground">{current?.label ?? ''}</strong> 标签下的
+                  <strong className="text-foreground"> {total} </strong> 个账号，同时清理它们的
                   取件链接与定时轮询任务。此操作不可撤销，建议先导出备份。
                 </p>
                 <p>
@@ -914,10 +1035,12 @@ function TotpDialog({
 
 function ImportDialog({
   open,
+  provider,
   onClose,
   onDone,
 }: {
   open: boolean
+  provider: Provider | null
   onClose: () => void
   onDone: () => void
 }) {
@@ -927,7 +1050,12 @@ function ImportDialog({
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<ImportResult | null>(null)
   const [error, setError] = useState('')
+  const [autoDetect, setAutoDetect] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+
+  const isGmail = (provider?.key ?? 'gmail') === 'gmail'
+  /** Empty when auto-detecting: the backend then infers the provider. */
+  const forcedProvider = autoDetect ? '' : (provider?.key ?? '')
 
   useEffect(() => {
     if (open) {
@@ -935,6 +1063,7 @@ function ImportDialog({
       setResult(null)
       setError('')
       setOverwrite(false)
+      setAutoDetect(false)
     }
   }, [open])
 
@@ -956,7 +1085,7 @@ function ImportDialog({
     setBusy(true)
     setError('')
     try {
-      const res = await api.importAccounts(content, overwrite)
+      const res = await api.importAccounts(content, overwrite, forcedProvider || undefined)
       setResult(res)
       toast(
         `导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}，失败 ${res.failed}`,
@@ -976,13 +1105,29 @@ function ImportDialog({
     <Dialog open={open} onOpenChange={(v) => !v && !busy && onClose()}>
       <DialogContent className="sm:max-w-xl" showCloseButton={!busy}>
         <DialogHeader>
-          <DialogTitle>导入账号</DialogTitle>
-          <DialogDescription>每行一个账号，支持粘贴或选择文件</DialogDescription>
+          <DialogTitle>导入 {autoDetect ? '账号' : (provider?.label ?? '账号')}</DialogTitle>
+          <DialogDescription>
+            每行一个账号，支持粘贴或选择文件
+            {provider && !autoDetect ? ` · 仅导入到 ${provider.label} 标签` : ' · 按邮箱域名自动归类'}
+          </DialogDescription>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
           <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[10.5px] leading-relaxed text-muted-foreground">
-            每行格式：<code className="rounded bg-background px-1 py-px font-mono">邮箱----密码----2FA密钥----应用专用密码</code>
+            每行格式：
+            <code className="rounded bg-background px-1 py-px font-mono">
+              {isGmail && !autoDetect
+                ? '邮箱----密码----2FA密钥----应用专用密码'
+                : autoDetect
+                  ? '邮箱----密码 或 邮箱----密码----2FA密钥----应用密码'
+                  : '邮箱----密码'}
+            </code>
+            <br />
+            {autoDetect
+              ? '按域名自动识别 Gmail / GMX / mail.com / WEB.DE，无法识别时归入 Gmail。'
+              : isGmail
+                ? 'Gmail 使用应用专用密码取件；2FA 列可留空。'
+                : `${provider?.label} 使用账号密码取件，后台自动连接 ${provider?.host}。`}
             <br />
             也支持 Tab / 竖线 / 逗号分隔；空行与 # 开头的行会被忽略。
           </div>
@@ -1008,6 +1153,12 @@ function ImportDialog({
                 覆盖已存在账号
               </Label>
             </div>
+            <div className="flex items-center gap-1.5">
+              <Switch id="autodetect" checked={autoDetect} onCheckedChange={setAutoDetect} />
+              <Label htmlFor="autodetect" className="text-[11px] font-normal text-muted-foreground">
+                自动识别服务商
+              </Label>
+            </div>
             <div className="flex-1" />
             <span className="text-[10.5px] text-muted-foreground">待导入 {lineCount} 行</span>
           </div>
@@ -1017,7 +1168,11 @@ function ImportDialog({
             onChange={(e) => setContent(e.target.value)}
             rows={9}
             placeholder={
-              'user@gmail.com----accountpass----JBSWY3DPEHPK3PXP----abcdefghijklmnop\nuser2@gmail.com----pass2--------abcdefghijklmnop'
+              isGmail && !autoDetect
+                ? 'user@gmail.com----accountpass----JBSWY3DPEHPK3PXP----abcdefghijklmnop\nuser2@gmail.com----pass2--------abcdefghijklmnop'
+                : autoDetect
+                  ? 'someone@gmx.net----accountpass\nsomeone@mail.com----accountpass\nalice@gmail.com----pw----SECRET----apppass'
+                  : 'someone@gmx.net----accountpass\nsomeone@gmx.us----accountpass'
             }
             className="max-h-64 min-h-36 font-mono text-[11px]"
           />

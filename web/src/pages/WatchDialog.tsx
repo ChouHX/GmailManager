@@ -52,6 +52,13 @@ interface FormState {
 /** accountId "0" targets the whole pool. */
 const ALL_ACCOUNTS = '0'
 
+const PROVIDER_LABELS: Record<string, string> = {
+  gmail: 'Gmail',
+  gmx: 'GMX',
+  mailcom: 'Mail.com',
+  webde: 'WEB.DE',
+}
+
 const EMPTY: FormState = {
   accountId: ALL_ACCOUNTS,
   name: '',
@@ -193,6 +200,9 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
                 {accounts.map((a) => (
                   <SelectItem key={a.id} value={String(a.id)} className="text-[12px]">
                     {a.email}
+                    <span className="ml-1 text-[9.5px] text-muted-foreground">
+                      {PROVIDER_LABELS[a.provider] ?? a.provider}
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>

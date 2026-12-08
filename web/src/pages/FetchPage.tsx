@@ -13,7 +13,7 @@ import {
   Square,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { api, ApiError, type Account, type FetchResult } from '../api'
+import { api, ApiError, type Account, type FetchResult, type Provider } from '../api'
 import { useToast } from '../components/ToastProvider'
 import { PageHeader, EmptyState } from '../components/PageHeader'
 import { MessageDialog } from './MessageDialog'
@@ -22,6 +22,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Pagination } from '@/components/ui/pagination'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
@@ -45,6 +46,11 @@ import { StatusIsland, type IslandTask } from '@/components/kokonutui/status-isl
 
 const CONCURRENCY = 5
 
+/** Whether an account has the credential its provider needs for IMAP. */
+function hasSecret(row: Account): boolean {
+  return row.provider === 'gmail' ? row.hasAppPassword : row.hasPassword || row.hasAppPassword
+}
+
 const FOLDERS = [
   { value: 'auto', label: '收件箱 + 垃圾箱' },
   { value: 'inbox', label: '仅收件箱' },
@@ -63,6 +69,9 @@ export function FetchPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [folder, setFolder] = useState('auto')
+  const [providers, setProviders] = useState<Provider[]>([])
+  const [activeProvider, setActiveProvider] = useState<string>('gmail')
+  const current = providers.find((p) => p.key === activeProvider) ?? null
   const [selected, setSelected] = useState<number[]>([])
   const [running, setRunning] = useState(false)
   const [tasks, setTasks] = useState<IslandTask[]>([])
@@ -90,7 +99,7 @@ export function FetchPage() {
       if (!silent) setLoading(true)
       setError('')
       try {
-        const res = await api.listAccounts(page, pageSize, query)
+        const res = await api.listAccounts(page, pageSize, query, activeProvider)
         if (seq !== loadSeq.current) return
         setRows(res.items ?? [])
         setTotal(res.total)
@@ -102,8 +111,20 @@ export function FetchPage() {
         if (seq === loadSeq.current) setLoading(false)
       }
     },
-    [page, pageSize, query],
+    [page, pageSize, query, activeProvider],
   )
+
+  useEffect(() => {
+    api
+      .providers()
+      .then((res) => {
+        const items = res.items ?? []
+        setProviders(items)
+        const first = items.find((p) => (p.count ?? 0) > 0) ?? items[0]
+        if (first) setActiveProvider(first.key)
+      })
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     void load()
@@ -266,9 +287,19 @@ export function FetchPage() {
     }
   }
 
-  const copySecret = async (value: string) => {
-    const ok = await copyText(value)
-    toast(ok ? '应用密码已复制' : '复制失败', ok ? 'success' : 'error')
+  /** Copies the credential the account uses for IMAP (masked in list rows). */
+  const copySecret = async (row: Account) => {
+    try {
+      const s = await api.secret(row.id)
+      if (!s.primary) {
+        toast('该账号未设置取件密码', 'warning')
+        return
+      }
+      const ok = await copyText(s.primary)
+      toast(ok ? '取件密码已复制' : '复制失败', ok ? 'success' : 'error')
+    } catch (err) {
+      toast(err instanceof ApiError ? err.message : '获取密码失败', 'error')
+    }
   }
 
   const folderLabel = useMemo(
@@ -280,8 +311,8 @@ export function FetchPage() {
     <div className="space-y-3">
       <PageHeader
         title="账号取件"
-        subtitle={`通过 IMAP 使用应用专用密码取件 · 当前范围：${folderLabel}`}
-        meta={<Badge variant="muted">{total} 个账号</Badge>}
+        subtitle={`通过 IMAP 取件 · ${current?.label ?? ''} · 当前范围：${folderLabel}`}
+        meta={<Badge variant="muted">{current?.label ?? ''} {total} 个</Badge>}
         actions={
           <>
             <Select value={folder} onValueChange={setFolder}>
@@ -318,6 +349,26 @@ export function FetchPage() {
           </>
         }
       />
+
+      <Tabs
+        value={activeProvider}
+        onValueChange={(v) => {
+          setActiveProvider(v)
+          setPage(1)
+          setSelected([])
+        }}
+      >
+        <TabsList className="flex-wrap">
+          {providers.map((p) => (
+            <TabsTrigger key={p.key} value={p.key}>
+              {p.label}
+              <span className="ml-1 rounded bg-background/70 px-1 text-[9.5px] tabular-nums text-muted-foreground">
+                {p.count ?? 0}
+              </span>
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
 
       <div className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
         <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
@@ -382,7 +433,7 @@ export function FetchPage() {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[12.5px] font-medium">{row.email}</span>
-                      {!row.hasAppPassword && <Badge variant="warning">缺少密码</Badge>}
+                      {!hasSecret(row) && <Badge variant="warning">缺少密码</Badge>}
                     </div>
                     <div className="mt-1 flex min-w-0 items-center gap-1.5 text-[10.5px]">
                       {row.lastFetchStatus === 'error' ? (
@@ -406,14 +457,14 @@ export function FetchPage() {
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground/80">
                       <span className="whitespace-nowrap">{relativeTime(row.lastFetchAt)}</span>
-                      {row.hasAppPassword && (
+                      {hasSecret(row) && (
                         <button
                           type="button"
-                          onClick={() => void copySecret(row.appPassword)}
+                          onClick={() => void copySecret(row)}
                           className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-accent"
                         >
                           <Copy className="size-2.5" />
-                          应用密码
+                          {row.provider === 'gmail' ? '应用密码' : '取件密码'}
                         </button>
                       )}
                     </div>
@@ -446,7 +497,7 @@ export function FetchPage() {
                 />
               </TableHead>
               <TableHead className="w-[210px]">邮箱</TableHead>
-              <TableHead className="w-[140px]">应用密码</TableHead>
+              <TableHead className="w-[140px]">取件密码</TableHead>
               <TableHead className="w-[142px]">最近取件</TableHead>
               <TableHead>最新邮件</TableHead>
               <TableHead className="w-[84px] text-right">操作</TableHead>
@@ -489,14 +540,14 @@ export function FetchPage() {
                   <TableCell>
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-[12px] font-medium">{row.email}</span>
-                      {!row.hasAppPassword && <Badge variant="warning">缺少密码</Badge>}
+                      {!hasSecret(row) && <Badge variant="warning">缺少密码</Badge>}
                     </div>
                     {row.note && (
                       <p className="truncate text-[10px] text-muted-foreground">{row.note}</p>
                     )}
                   </TableCell>
                   <TableCell>
-                    {row.hasAppPassword ? (
+                    {hasSecret(row) ? (
                       <div className="flex items-center gap-1">
                         <span className="font-mono text-[10.5px] tracking-[0.06em] text-muted-foreground">
                           •••• •••• ••••
@@ -505,14 +556,16 @@ export function FetchPage() {
                           <TooltipTrigger asChild>
                             <button
                               type="button"
-                              onClick={() => void copySecret(row.appPassword)}
+                              onClick={() => void copySecret(row)}
                               aria-label="复制应用密码"
                               className="rounded p-0.5 text-muted-foreground/60 transition-colors hover:text-foreground"
                             >
                               <Copy className="size-2.5" />
                             </button>
                           </TooltipTrigger>
-                          <TooltipContent>复制应用密码</TooltipContent>
+                          <TooltipContent>
+                            {row.provider === 'gmail' ? '复制应用专用密码' : '复制账号密码'}
+                          </TooltipContent>
                         </Tooltip>
                       </div>
                     ) : (

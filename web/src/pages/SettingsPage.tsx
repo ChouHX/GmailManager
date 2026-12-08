@@ -25,8 +25,9 @@ const ENV_ROWS: [string, string, string][] = [
   ['GM_SECRET', '（自动生成）', '凭据加密密钥；修改后旧数据无法解密'],
   ['GM_DATA_DIR', '/data', 'SQLite 与密钥文件目录（需挂载卷持久化）'],
   ['GM_ADDR', ':8080', 'HTTP 监听地址'],
-  ['GM_IMAP_HOST', 'imap.gmail.com', 'IMAP 服务器'],
+  ['GM_IMAP_HOST', 'imap.gmail.com', '默认 IMAP 服务器（默认值以外的值全局覆盖各服务商地址）'],
   ['GM_IMAP_PORT', '993', 'IMAP TLS 端口'],
+  ['GM_IMAP_PROXY', '（空）', 'IMAP 走代理：socks5://127.0.0.1:10808'],
   ['GM_FETCH_CONCURRENCY', '6', '服务端并发取件数'],
   ['GM_FETCH_TIMEOUT_SECONDS', '60', '单账号取件超时'],
   ['GM_FETCH_LIMIT', '10', '单账号默认取件数量上限'],
@@ -107,8 +108,16 @@ export function SettingsPage() {
             账号密码、2FA 密钥与应用专用密码使用 AES-256-GCM 加密后写入 SQLite。密钥来自
             GM_SECRET，未设置时自动生成并保存在数据目录的 secret.key，请随数据库一同备份。
           </Note>
-          <Note icon={<KeyRound className="size-3" />} title="应用专用密码">
-            Gmail IMAP 必须使用 16 位应用专用密码（需先开启两步验证）。账号主密码无法用于 IMAP 登录。
+          <Note icon={<KeyRound className="size-3" />} title="按服务商取件">
+            Gmail 使用 16 位应用专用密码（需先开启两步验证）；GMX / mail.com / WEB.DE
+            使用账号密码。账号管理页按服务商分标签，导入格式分别为
+            <code className="mx-1 font-mono text-[10.5px]">邮箱----密码----2FA----应用密码</code>
+            与 <code className="mx-1 font-mono text-[10.5px]">邮箱----密码</code>。
+          </Note>
+          <Note icon={<Mail className="size-3" />} title="IMAP 服务器">
+            Gmail imap.gmail.com；GMX 按域名使用 imap.gmx.net（.de/.net/.at…）或
+            imap.gmx.com（.com/.us）；mail.com imap.mail.com；WEB.DE imap.web.de。
+            每个账号也可在编辑框中单独指定服务器与端口。
           </Note>
           <Note icon={<Mail className="size-3" />} title="取件范围">
             默认同时读取收件箱、垃圾邮件与已删除邮件，按时间倒序合并。单账号取件返回最新 10 封，
@@ -123,12 +132,18 @@ export function SettingsPage() {
 
       <Panel title="账号导入格式" icon={<Mail className="size-3" />}>
         <pre className="m-0 overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
-{`邮箱----密码----2FA密钥----应用专用密码
+{`# Gmail（应用专用密码）
 alice@gmail.com----MyPass123!----JBSWY3DPEHPK3PXP----abcd efgh ijkl mnop
-bob@gmail.com----OtherPass----KRSXG5CTMVRXEZLU----qrstuvwxyzabcdef`}
+
+# GMX / mail.com / WEB.DE（账号密码）
+someone@gmx.net----accountpass
+someone@gmx.us----accountpass
+someone@mail.com----accountpass
+someone@web.de----accountpass`}
         </pre>
         <p className="mt-2 text-[10.5px] text-muted-foreground">
-          也支持 Tab、竖线或逗号分隔；2FA 列留空表示未配置；应用密码中的空格会自动移除。
+          也支持 Tab、竖线或逗号分隔；导入时按邮箱域名自动归类到对应服务商标签，
+          也可在导入框中选择「自动识别服务商」或指定标签。2FA 列留空表示未配置。
         </p>
       </Panel>
     </div>

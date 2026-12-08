@@ -16,6 +16,8 @@ import (
 
 	"gmailmanager/internal/config"
 	"gmailmanager/internal/imapx"
+	"gmailmanager/internal/mailauth"
+	"gmailmanager/internal/provider"
 	"gmailmanager/internal/secret"
 	"gmailmanager/internal/store"
 	"gmailmanager/internal/totp"
@@ -50,10 +52,13 @@ func New(cfg config.Config, st *store.Store, box *secret.Box, assets http.Handle
 		build.Commit = "none"
 	}
 	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		box:      box,
-		fetcher:  imapx.New(imapx.Config{Host: cfg.IMAPHost, Port: cfg.IMAPPort, Timeout: cfg.FetchTimeout, Plaintext: cfg.PlaintextIMAP}),
+		cfg:   cfg,
+		store: st,
+		box:   box,
+		fetcher: imapx.New(imapx.Config{
+			Host: cfg.IMAPHost, Port: cfg.IMAPPort, Timeout: cfg.FetchTimeout,
+			Plaintext: cfg.PlaintextIMAP, ProxyURL: cfg.IMAPProxyURL,
+		}),
 		sessions: newSessionManager(cfg.Secret, cfg.SessionTTL, cfg.CookieSecure),
 		assets:   assets,
 		fetchSem: make(chan struct{}, maxInt(2, cfg.FetchConcurrency)),
@@ -93,6 +98,9 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/stats", s.auth(s.handleStats))
 
+	// Provider catalogue shown as tabs on the account page.
+	mux.HandleFunc("GET /api/providers", s.auth(s.handleProviders))
+
 	mux.HandleFunc("GET /api/accounts", s.auth(s.handleListAccounts))
 	mux.HandleFunc("POST /api/accounts", s.auth(s.handleCreateAccount))
 	mux.HandleFunc("PUT /api/accounts/{id}", s.auth(s.handleUpdateAccount))
@@ -103,6 +111,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/accounts/export", s.auth(s.handleExport))
 	mux.HandleFunc("POST /api/accounts/{id}/verify", s.auth(s.handleVerify))
 	mux.HandleFunc("GET /api/accounts/{id}/totp", s.auth(s.handleTOTP))
+	mux.HandleFunc("GET /api/accounts/{id}/secret", s.auth(s.handleSecret))
 
 	mux.HandleFunc("POST /api/fetch/batch", s.auth(s.handleBatchFetch))
 	mux.HandleFunc("GET /api/fetch/{id}", s.auth(s.handleAccountFetch))
@@ -226,6 +235,9 @@ func pathID(r *http.Request) (int64, error) {
 type accountDTO struct {
 	ID               int64  `json:"id"`
 	Email            string `json:"email"`
+	Provider         string `json:"provider"`
+	IMAPHost         string `json:"imapHost"`
+	IMAPPort         int    `json:"imapPort"`
 	Password         string `json:"password"`
 	TOTPSecret       string `json:"totpSecret"`
 	AppPassword      string `json:"appPassword"`
@@ -250,6 +262,9 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 	dto := accountDTO{
 		ID:               a.ID,
 		Email:            a.Email,
+		Provider:         store.NormalizeProvider(a.Provider),
+		IMAPHost:         a.IMAPHost,
+		IMAPPort:         a.IMAPPort,
 		Note:             a.Note,
 		HasPassword:      a.Password != "",
 		HasTOTP:          a.TOTPSecret != "",
@@ -282,16 +297,10 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 	return dto
 }
 
-// creds decrypts the credentials needed for IMAP.
+// creds decrypts the credentials needed for IMAP. Gmail uses the app password,
+// the other providers the account password.
 func (s *Server) creds(a store.Account) (imapx.Credentials, error) {
-	appPass, err := s.box.Decrypt(a.AppPassword)
-	if err != nil {
-		return imapx.Credentials{}, err
-	}
-	if strings.TrimSpace(appPass) == "" {
-		return imapx.Credentials{}, errors.New("该账号未配置应用专用密码")
-	}
-	return imapx.Credentials{Email: a.Email, AppPassword: strings.ReplaceAll(appPass, " ", "")}, nil
+	return mailauth.Resolve(s.box, a)
 }
 
 // ---------- auth handlers ----------
@@ -345,6 +354,30 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 // ---------- account handlers ----------
 
+// providerDTO describes one provider tab, including how many accounts it holds.
+func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.store.Stats(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(provider.All()))
+	for _, d := range provider.All() {
+		out = append(out, map[string]any{
+			"key":           d.Key,
+			"label":         d.Label,
+			"short":         d.Short,
+			"host":          d.Host,
+			"port":          d.Port,
+			"passwordLabel": d.PasswordLabel,
+			"hint":          d.Hint,
+			"count":         stats.ByProvider[string(d.Key)],
+			"imapProxy":     s.cfg.IMAPProxyURL,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	st, err := s.store.Stats(r.Context())
 	if err != nil {
@@ -358,7 +391,11 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	pageSize, _ := strconv.Atoi(q.Get("pageSize"))
-	p := store.ListParams{Page: page, PageSize: pageSize, Query: q.Get("q")}
+	p := store.ListParams{Page: page, PageSize: pageSize, Query: q.Get("q"), Provider: q.Get("provider")}
+	if p.Provider != "" && !provider.Valid(provider.Key(p.Provider)) {
+		writeErr(w, http.StatusBadRequest, "不支持的邮箱服务商")
+		return
+	}
 	items, total, err := s.store.List(r.Context(), p)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -379,10 +416,13 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 
 type accountReq struct {
 	Email       string `json:"email"`
+	Provider    string `json:"provider"`
 	Password    string `json:"password"`
 	TOTPSecret  string `json:"totpSecret"`
 	AppPassword string `json:"appPassword"`
 	Note        string `json:"note"`
+	IMAPHost    string `json:"imapHost"`
+	IMAPPort    int    `json:"imapPort"`
 }
 
 func validEmail(e string) bool {
@@ -397,21 +437,74 @@ func validEmail(e string) bool {
 	return strings.Contains(e[at+1:], ".")
 }
 
+// resolveProvider picks the provider of a submitted account: an explicit key
+// wins, otherwise it is detected from the mailbox domain.
+func resolveProvider(explicit, email string) (provider.Key, bool) {
+	if k := provider.Key(strings.TrimSpace(strings.ToLower(explicit))); k != "" {
+		if !provider.Valid(k) {
+			return "", false
+		}
+		return k, true
+	}
+	return provider.DetectOr(email, provider.Gmail), true
+}
+
+// normalizeIMAPTarget validates the optional host/port override.
+func normalizeIMAPTarget(host string, port int) (string, int, string) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		if port != 0 {
+			return "", 0, "填写端口时必须同时填写 IMAP 服务器"
+		}
+		return "", 0, ""
+	}
+	if strings.ContainsAny(host, " /\\") {
+		return "", 0, "IMAP 服务器格式不正确"
+	}
+	if port == 0 {
+		port = provider.DefaultPort
+	}
+	if port < 1 || port > 65535 {
+		return "", 0, "IMAP 端口无效"
+	}
+	return host, port, ""
+}
+
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req accountReq
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	req.Email = strings.TrimSpace(req.Email)
 	if !validEmail(req.Email) {
 		writeErr(w, http.StatusBadRequest, "邮箱地址格式不正确")
 		return
 	}
-	if strings.TrimSpace(req.AppPassword) == "" {
+	key, ok := resolveProvider(req.Provider, req.Email)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "不支持的邮箱服务商")
+		return
+	}
+	host, port, msg := normalizeIMAPTarget(req.IMAPHost, req.IMAPPort)
+	if msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	// Gmail authenticates with an app password; the others with the account
+	// password, so only the field that provider uses is required.
+	if key == provider.Gmail && strings.TrimSpace(req.AppPassword) == "" {
 		writeErr(w, http.StatusBadRequest, "请填写应用专用密码")
 		return
 	}
-	acc := store.Account{Email: req.Email, Note: strings.TrimSpace(req.Note), TOTPSecret: totp.Normalize(req.TOTPSecret)}
+	if key != provider.Gmail && strings.TrimSpace(req.Password) == "" && strings.TrimSpace(req.AppPassword) == "" {
+		writeErr(w, http.StatusBadRequest, "请填写账号密码")
+		return
+	}
+	acc := store.Account{
+		Email: req.Email, Provider: string(key), Note: strings.TrimSpace(req.Note),
+		TOTPSecret: totp.Normalize(req.TOTPSecret), IMAPHost: host, IMAPPort: port,
+	}
 	var err error
 	if acc.Password, err = s.box.Encrypt(strings.TrimSpace(req.Password)); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -457,11 +550,24 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if !validEmail(req.Email) {
-		writeErr(w, http.StatusBadRequest, "邮箱地址格式不正确")
+	key, ok := resolveProvider(req.Provider, req.Email)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "不支持的邮箱服务商")
 		return
 	}
-	acc := store.Account{ID: id, Email: req.Email, Note: strings.TrimSpace(req.Note)}
+	host, port, msg := normalizeIMAPTarget(req.IMAPHost, req.IMAPPort)
+	if msg != "" {
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	if strings.TrimSpace(req.Provider) == "" {
+		// Editing without an explicit provider keeps the stored one.
+		key = provider.Key(store.NormalizeProvider(existing.Provider))
+	}
+	acc := store.Account{
+		ID: id, Email: req.Email, Note: strings.TrimSpace(req.Note),
+		Provider: string(key), IMAPHost: host, IMAPPort: port,
+	}
 	acc.Password = existing.Password
 	acc.TOTPSecret = existing.TOTPSecret
 	acc.AppPassword = existing.AppPassword
@@ -536,7 +642,8 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 // an accidental click.
 func (s *Server) handleClearAccounts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Confirm string `json:"confirm"`
+		Confirm  string `json:"confirm"`
+		Provider string `json:"provider"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -546,133 +653,21 @@ func (s *Server) handleClearAccounts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请输入「清空」以确认操作")
 		return
 	}
-	removed, err := s.store.ClearAccounts(r.Context())
+	if req.Provider != "" && !provider.Valid(provider.Key(req.Provider)) {
+		writeErr(w, http.StatusBadRequest, "不支持的邮箱服务商")
+		return
+	}
+	removed, err := s.store.ClearAccountsByProvider(r.Context(), req.Provider)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf("account pool cleared: %d accounts removed", removed)
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": removed})
-}
-
-func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
-	idsParam := r.URL.Query().Get("ids")
-	var accounts []store.Account
-	if idsParam != "" {
-		var ids []int64
-		for _, part := range strings.Split(idsParam, ",") {
-			if v, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil {
-				ids = append(ids, v)
-			}
-		}
-		accounts, _ = s.store.GetMany(r.Context(), ids)
+	if req.Provider == "" {
+		log.Printf("account pool cleared: %d accounts removed", removed)
 	} else {
-		page := 1
-		for {
-			items, total, err := s.store.List(r.Context(), store.ListParams{Page: page, PageSize: 200})
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			accounts = append(accounts, items...)
-			if len(accounts) >= total || len(items) == 0 {
-				break
-			}
-			page++
-		}
+		log.Printf("account pool cleared for %s: %d accounts removed", req.Provider, removed)
 	}
-	var b strings.Builder
-	for _, a := range accounts {
-		password, _ := s.box.Decrypt(a.Password)
-		totpSecret, _ := s.box.Decrypt(a.TOTPSecret)
-		appPassword, _ := s.box.Decrypt(a.AppPassword)
-		b.WriteString(store.FormatExportLine(a.Email, password, totpSecret, appPassword))
-		b.WriteString("\n")
-	}
-	filename := "gmail-accounts-" + time.Now().Format("20060102-150405") + ".txt"
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, b.String())
-}
-
-type importReq struct {
-	Content   string `json:"content"`
-	Overwrite bool   `json:"overwrite"`
-	SkipBad   bool   `json:"skipBad"`
-}
-
-type importRowResult struct {
-	Email   string `json:"email"`
-	Status  string `json:"status"`
-	Message string `json:"message"`
-}
-
-func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
-	var req importReq
-	if err := readJSON(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	lines := strings.Split(strings.ReplaceAll(req.Content, "\r\n", "\n"), "\n")
-	var (
-		created, updated, skipped, failed int
-		rows                              []importRowResult
-	)
-	for _, line := range lines {
-		fields, ok := store.ParseImportLine(line)
-		if !ok {
-			if strings.TrimSpace(line) != "" {
-				failed++
-				rows = append(rows, importRowResult{Email: truncateLine(line), Status: "failed", Message: "格式不正确，应为 邮箱----密码----2FA----应用密码"})
-			}
-			continue
-		}
-		email, password, totpSecret, appPassword := fields[0], fields[1], fields[2], fields[3]
-		if !validEmail(email) {
-			failed++
-			rows = append(rows, importRowResult{Email: email, Status: "failed", Message: "邮箱格式不正确"})
-			continue
-		}
-		acc := store.Account{Email: email}
-		var err error
-		if acc.Password, err = s.box.Encrypt(password); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if acc.TOTPSecret, err = s.box.Encrypt(totp.Normalize(totpSecret)); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		if acc.AppPassword, err = s.box.Encrypt(strings.ReplaceAll(appPassword, " ", "")); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		inserted, err := s.store.Upsert(r.Context(), acc, req.Overwrite)
-		if err != nil {
-			failed++
-			rows = append(rows, importRowResult{Email: email, Status: "failed", Message: err.Error()})
-			continue
-		}
-		switch {
-		case inserted:
-			created++
-			rows = append(rows, importRowResult{Email: email, Status: "created", Message: "已新增"})
-		case req.Overwrite:
-			updated++
-			rows = append(rows, importRowResult{Email: email, Status: "updated", Message: "已更新"})
-		default:
-			skipped++
-			rows = append(rows, importRowResult{Email: email, Status: "skipped", Message: "已存在，跳过"})
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"created": created,
-		"updated": updated,
-		"skipped": skipped,
-		"failed":  failed,
-		"rows":    rows,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": removed})
 }
 
 func truncateLine(s string) string {
@@ -714,6 +709,39 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "IMAP 登录成功"})
+}
+
+// handleSecret returns the decrypted credential of one account so the UI can
+// copy or reveal it on demand. Every call is logged because it exposes a
+// plaintext password.
+func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "无效的 ID")
+		return
+	}
+	acc, err := s.store.Get(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "账号不存在")
+		return
+	} else if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	password, _ := s.box.Decrypt(acc.Password)
+	appPassword, _ := s.box.Decrypt(acc.AppPassword)
+	primary := password
+	if store.NormalizeProvider(acc.Provider) == string(provider.Gmail) || primary == "" {
+		primary = appPassword
+	}
+	log.Printf("secret revealed for account %d (%s)", acc.ID, acc.Email)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"email":       acc.Email,
+		"provider":    store.NormalizeProvider(acc.Provider),
+		"password":    password,
+		"appPassword": appPassword,
+		"primary":     primary,
+	})
 }
 
 func (s *Server) handleTOTP(w http.ResponseWriter, r *http.Request) {

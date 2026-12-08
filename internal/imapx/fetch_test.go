@@ -41,7 +41,7 @@ func TestLatestMergesInboxSpamAndTrash(t *testing.T) {
 	addr, _ := startTestServer(t, defaultBoxes())
 	f := newTestFetcher(addr)
 
-	res, err := f.Latest(context.Background(), Credentials{Email: "user@gmail.com", AppPassword: "apppass"}, 10, FolderAuto)
+	res, err := f.Latest(context.Background(), Credentials{Email: "user@gmail.com", Secret: "apppass"}, 10, FolderAuto)
 	if err != nil {
 		t.Fatalf("latest: %v", err)
 	}
@@ -81,7 +81,7 @@ func TestLatestMergesInboxSpamAndTrash(t *testing.T) {
 func TestLatestRespectsLimitAndFolder(t *testing.T) {
 	addr, _ := startTestServer(t, defaultBoxes())
 	f := newTestFetcher(addr)
-	cred := Credentials{Email: "user@gmail.com", AppPassword: "apppass"}
+	cred := Credentials{Email: "user@gmail.com", Secret: "apppass"}
 
 	res, err := f.Latest(context.Background(), cred, 1, FolderAuto)
 	if err != nil {
@@ -117,7 +117,7 @@ func TestLatestBadPassword(t *testing.T) {
 	addr, _ := startTestServer(t, defaultBoxes())
 	f := newTestFetcher(addr)
 
-	res, err := f.Latest(context.Background(), Credentials{Email: "user@gmail.com", AppPassword: "wrong"}, 10, FolderAuto)
+	res, err := f.Latest(context.Background(), Credentials{Email: "user@gmail.com", Secret: "wrong"}, 10, FolderAuto)
 	if err == nil {
 		t.Fatal("expected login error")
 	}
@@ -133,10 +133,10 @@ func TestVerify(t *testing.T) {
 	addr, _ := startTestServer(t, defaultBoxes())
 	f := newTestFetcher(addr)
 
-	if err := f.Verify(context.Background(), Credentials{Email: "user@gmail.com", AppPassword: "apppass"}); err != nil {
+	if err := f.Verify(context.Background(), Credentials{Email: "user@gmail.com", Secret: "apppass"}); err != nil {
 		t.Fatalf("verify should succeed: %v", err)
 	}
-	if err := f.Verify(context.Background(), Credentials{Email: "user@gmail.com", AppPassword: "nope"}); err == nil {
+	if err := f.Verify(context.Background(), Credentials{Email: "user@gmail.com", Secret: "nope"}); err == nil {
 		t.Fatal("verify should fail with a bad password")
 	}
 }
@@ -152,7 +152,7 @@ func TestMessageDetail(t *testing.T) {
 	})
 	addr, _ := startTestServer(t, boxes)
 	f := newTestFetcher(addr)
-	cred := Credentials{Email: "user@gmail.com", AppPassword: "apppass"}
+	cred := Credentials{Email: "user@gmail.com", Secret: "apppass"}
 
 	detail, err := f.Message(context.Background(), cred, "INBOX", 13)
 	if err != nil {
@@ -177,8 +177,8 @@ func TestBatchPreservesOrder(t *testing.T) {
 	f := newTestFetcher(addr)
 
 	creds := []Credentials{
-		{Email: "user@gmail.com", AppPassword: "apppass"},
-		{Email: "user@gmail.com", AppPassword: "bad"},
+		{Email: "user@gmail.com", Secret: "apppass"},
+		{Email: "user@gmail.com", Secret: "bad"},
 	}
 	results := f.Batch(context.Background(), creds, 1, FolderAuto, 2)
 	if len(results) != 2 {

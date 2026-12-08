@@ -1,4 +1,6 @@
-// Package imapx fetches messages from Gmail over IMAP using app passwords.
+// Package imapx fetches messages from Gmail / GMX / mail.com / WEB.DE over
+// IMAP. Gmail requires an app password, the others use the account password;
+// the difference lives in Credentials.Provider.
 package imapx
 
 import (
@@ -10,6 +12,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +26,9 @@ import (
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/mail"
 	"github.com/microcosm-cc/bluemonday"
+	"golang.org/x/net/proxy"
+
+	"gmailmanager/internal/provider"
 )
 
 // Folder keys understood by the API.
@@ -40,23 +47,38 @@ func init() {
 
 // Credentials describes a mailbox login.
 type Credentials struct {
-	Email       string
-	AppPassword string
+	Email string
+	// Secret is the password handed to IMAP: Gmail app password, or the
+	// account password for GMX / mail.com / WEB.DE.
+	Secret string
+	// Provider selects IMAP hosts and folder names. Empty means Gmail.
+	Provider provider.Key
+	// Host / Port override the provider defaults when set.
+	Host string
+	Port int
 }
+
+// AppPassword keeps the old field name working for Gmail callers.
+func (c Credentials) AppPassword() string { return c.Secret }
 
 // Config controls connection and fetch behaviour.
 type Config struct {
-	Host      string
-	Port      int
-	Timeout   time.Duration
-	UserAgent string
-	// Plaintext disables TLS. Only for tests; Gmail always requires TLS.
+	// Host is used for accounts without an explicit host (mostly tests).
+	Host    string
+	Port    int
+	Timeout time.Duration
+	// Plaintext disables TLS. Only for tests.
 	Plaintext bool
+	// ProxyURL routes IMAP connections through a SOCKS5 / HTTP proxy, e.g.
+	// socks5://127.0.0.1:10808. Empty connects directly.
+	ProxyURL string
 }
 
-// Fetcher connects to Gmail IMAP.
+// Fetcher connects to IMAP servers.
 type Fetcher struct {
 	cfg Config
+	// proxy dialer built once from cfg.ProxyURL (nil = direct).
+	dialer proxy.Dialer
 }
 
 // New creates a Fetcher.
@@ -65,13 +87,27 @@ func New(cfg Config) *Fetcher {
 		cfg.Host = "imap.gmail.com"
 	}
 	if cfg.Port == 0 {
-		cfg.Port = 993
+		cfg.Port = provider.DefaultPort
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 60 * time.Second
 	}
-	return &Fetcher{cfg: cfg}
+	f := &Fetcher{cfg: cfg}
+	if strings.TrimSpace(cfg.ProxyURL) != "" {
+		u, err := url.Parse(strings.TrimSpace(cfg.ProxyURL))
+		if err != nil {
+			log.Printf("imap: invalid proxy url %q: %v", cfg.ProxyURL, err)
+		} else if d, err := proxy.FromURL(u, proxy.Direct); err != nil {
+			log.Printf("imap: cannot use proxy %q: %v", cfg.ProxyURL, err)
+		} else {
+			f.dialer = d
+		}
+	}
+	return f
 }
+
+// ProxyEnabled reports whether IMAP traffic goes through a proxy.
+func (f *Fetcher) ProxyEnabled() bool { return f.dialer != nil }
 
 // Summary is the lightweight message header shown in list views.
 type Summary struct {
@@ -89,6 +125,8 @@ type Summary struct {
 	MessageID   string   `json:"messageId,omitempty"`
 	HasAttachmt bool     `json:"hasAttachment"`
 	FolderLabel string   `json:"folderLabel"`
+	// Codes are 6-digit verification codes found in subject / snippet / body.
+	Codes []string `json:"codes,omitempty"`
 }
 
 // Attachment describes one non-inline part.
@@ -106,6 +144,7 @@ type Detail struct {
 	HTML        string       `json:"html"`
 	RawHTML     bool         `json:"rawHtml"`
 	Attachments []Attachment `json:"attachments"`
+	Codes       []string     `json:"codes,omitempty"`
 }
 
 // FetchResult is the outcome of one account fetch.
@@ -117,6 +156,8 @@ type FetchResult struct {
 	Messages   []Summary `json:"messages"`
 	FetchedAt  int64     `json:"fetchedAt"`
 	DurationMS int64     `json:"durationMs"`
+	Provider   string    `json:"provider,omitempty"`
+	Host       string    `json:"host,omitempty"`
 }
 
 var sanitizer = newSanitizer()
@@ -143,18 +184,117 @@ func newSanitizer() *bluemonday.Policy {
 	return p
 }
 
-func (f *Fetcher) dial(ctx context.Context) (*client.Client, error) {
-	addr := net.JoinHostPort(f.cfg.Host, strconv.Itoa(f.cfg.Port))
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
-	var c *client.Client
-	var err error
-	if f.cfg.Plaintext {
-		c, err = client.DialWithDialer(dialer, addr)
-	} else {
-		c, err = client.DialWithDialerTLS(dialer, addr, &tls.Config{ServerName: f.cfg.Host, MinVersion: tls.VersionTLS12})
+// proxyDialer adapts proxy.Dialer to the go-imap Dialer interface (which only
+// has Dial) while still honouring the context through a deadline.
+type proxyDialer struct {
+	d      proxy.Dialer
+	ctx    context.Context
+	direct net.Dialer
+}
+
+func (p proxyDialer) Dial(network, addr string) (net.Conn, error) {
+	if cd, ok := p.d.(proxy.ContextDialer); ok {
+		return cd.DialContext(p.ctx, network, addr)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("connect %s: %w", addr, err)
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, err := p.d.Dial(network, addr)
+		ch <- result{c, err}
+	}()
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-p.ctx.Done():
+		return nil, p.ctx.Err()
+	}
+}
+
+// endpoints resolves the IMAP servers to try for a credential set.
+func (f *Fetcher) endpoints(cred Credentials) []provider.Endpoint {
+	if strings.TrimSpace(cred.Host) != "" {
+		port := cred.Port
+		if port <= 0 {
+			port = provider.DefaultPort
+		}
+		return []provider.Endpoint{{Host: strings.TrimSpace(cred.Host), Port: port}}
+	}
+	// An explicitly configured server (anything other than the Gmail default)
+	// overrides every provider. This keeps GM_IMAP_HOST usable for relays and
+	// for the in-process test server.
+	if f.cfg.Host != "" && f.cfg.Host != defaultGmailHost {
+		port := f.cfg.Port
+		if cred.Port > 0 {
+			port = cred.Port
+		}
+		return []provider.Endpoint{{Host: f.cfg.Host, Port: port}}
+	}
+	eps := provider.Endpoints(provider.Key(cred.Provider), cred.Email)
+	if len(eps) == 0 {
+		eps = []provider.Endpoint{{Host: f.cfg.Host, Port: f.cfg.Port}}
+	}
+	if cred.Port > 0 {
+		for i := range eps {
+			eps[i].Port = cred.Port
+		}
+	}
+	return eps
+}
+
+// defaultGmailHost is the host a config value must differ from to be treated
+// as an override.
+const defaultGmailHost = "imap.gmail.com"
+
+// dial opens one IMAP connection, trying each endpoint until one answers.
+func (f *Fetcher) dial(ctx context.Context, cred Credentials) (*client.Client, string, error) {
+	eps := f.endpoints(cred)
+	var lastErr error
+	for _, ep := range eps {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		c, err := f.dialEndpoint(ctx, ep)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return c, ep.Host, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("没有可用的 IMAP 服务器")
+	}
+	return nil, "", lastErr
+}
+
+func (f *Fetcher) dialEndpoint(ctx context.Context, ep provider.Endpoint) (*client.Client, error) {
+	addr := net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port))
+	var (
+		c   *client.Client
+		err error
+	)
+	if f.dialer != nil {
+		d := proxyDialer{d: f.dialer, ctx: ctx}
+		if f.cfg.Plaintext {
+			c, err = client.DialWithDialer(d, addr)
+		} else {
+			c, err = client.DialWithDialerTLS(d, addr, &tls.Config{ServerName: ep.Host, MinVersion: tls.VersionTLS12})
+		}
+		if err != nil {
+			return nil, fmt.Errorf("经代理连接 %s 失败: %w", addr, err)
+		}
+	} else {
+		dialer := &net.Dialer{Timeout: 15 * time.Second}
+		if f.cfg.Plaintext {
+			c, err = client.DialWithDialer(dialer, addr)
+		} else {
+			c, err = client.DialWithDialerTLS(dialer, addr, &tls.Config{ServerName: ep.Host, MinVersion: tls.VersionTLS12})
+		}
+		if err != nil {
+			return nil, fmt.Errorf("connect %s: %w", addr, err)
+		}
 	}
 	c.Timeout = f.cfg.Timeout
 	c.ErrorLog = log.New(io.Discard, "", 0)
@@ -169,23 +309,64 @@ func (f *Fetcher) dial(ctx context.Context) (*client.Client, error) {
 	return c, nil
 }
 
+// session is an authenticated IMAP connection plus the mailbox view for the
+// provider it belongs to.
+type session struct {
+	c       *client.Client
+	cred    Credentials
+	host    string
+	boxes   []imap.MailboxInfo
+	boxesOK bool
+	cancel  context.CancelFunc
+}
+
+func (s *session) listOnce() []imap.MailboxInfo {
+	if s.boxesOK {
+		return s.boxes
+	}
+	s.boxes = listMailboxes(s.c)
+	s.boxesOK = true
+	return s.boxes
+}
+
+func (s *session) close() {
+	if s.c != nil {
+		_ = s.c.Logout()
+		s.c.Terminate()
+		s.c = nil
+	}
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+}
+
+// open connects, authenticates and returns a session. The context stays alive
+// until the session is closed.
+func (f *Fetcher) open(ctx context.Context, cred Credentials, timeout time.Duration) (*session, error) {
+	sctx, cancel := context.WithTimeout(ctx, timeout)
+	c, host, err := f.dial(sctx, cred)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if err := c.Login(cred.Email, cred.Secret); err != nil {
+		c.Logout()
+		c.Terminate()
+		cancel()
+		return nil, friendlyLoginErr(err)
+	}
+	return &session{c: c, cred: cred, host: host, cancel: cancel}, nil
+}
+
 // Verify logs in and selects INBOX, closing the connection afterwards.
 func (f *Fetcher) Verify(ctx context.Context, cred Credentials) error {
-	ctx, cancel := context.WithTimeout(ctx, f.cfg.Timeout)
-	defer cancel()
-
-	c, err := f.dial(ctx)
+	s, err := f.open(ctx, cred, f.cfg.Timeout)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		c.Logout()
-		c.Terminate()
-	}()
-	if err := c.Login(cred.Email, cred.AppPassword); err != nil {
-		return friendlyLoginErr(err)
-	}
-	if _, err := c.Select(imap.InboxName, true); err != nil {
+	defer s.close()
+	if _, err := s.c.Select(imap.InboxName, true); err != nil {
 		return fmt.Errorf("select INBOX: %w", err)
 	}
 	return nil
@@ -197,8 +378,10 @@ func friendlyLoginErr(err error) error {
 	case strings.Contains(msg, "invalid credentials"),
 		strings.Contains(msg, "authentication failed"),
 		strings.Contains(msg, "username and password not accepted"),
-		strings.Contains(msg, "invalid username or password"):
-		return errors.New("登录失败：应用专用密码无效（请确认已开启两步验证并使用 16 位 App Password）")
+		strings.Contains(msg, "invalid username or password"),
+		strings.Contains(msg, "invalid login"),
+		strings.Contains(msg, "login failed"):
+		return errors.New("登录失败：账号或密码不正确（Gmail 需使用 16 位应用专用密码）")
 	case strings.Contains(msg, "application-specific password required"):
 		return errors.New("登录失败：需要应用专用密码，请勿使用账号主密码")
 	case strings.Contains(msg, "too many"):
@@ -216,9 +399,9 @@ func mailboxLabel(name string) string {
 	switch {
 	case lower == "inbox":
 		return "收件箱"
-	case strings.Contains(lower, "spam"), strings.Contains(lower, "junk"):
+	case strings.Contains(lower, "spam"), strings.Contains(lower, "junk"), strings.Contains(lower, "spamverdacht"), strings.Contains(lower, "unerwünscht"):
 		return "垃圾邮件"
-	case strings.Contains(lower, "trash"), strings.Contains(lower, "deleted"):
+	case strings.Contains(lower, "trash"), strings.Contains(lower, "deleted"), strings.Contains(lower, "gelöscht"), strings.Contains(lower, "papierkorb"):
 		return "已删除"
 	case strings.Contains(lower, "sent"):
 		return "已发送"
@@ -235,19 +418,19 @@ type mailboxTarget struct {
 	label string
 }
 
-func (f *Fetcher) resolveMailboxes(c *client.Client, folder string) []mailboxTarget {
+func (f *Fetcher) resolveMailboxes(s *session, folder string) []mailboxTarget {
 	switch strings.ToLower(folder) {
 	case FolderInbox:
 		return []mailboxTarget{{imap.InboxName, "收件箱"}}
 	case FolderSpam:
-		return []mailboxTarget{{findSpam(c), "垃圾邮件"}}
+		return []mailboxTarget{{findBox(s, "spam"), "垃圾邮件"}}
 	case FolderTrash:
-		return []mailboxTarget{{findTrash(c), "已删除"}}
+		return []mailboxTarget{{findBox(s, "trash"), "已删除"}}
 	default:
 		return []mailboxTarget{
 			{imap.InboxName, "收件箱"},
-			{findSpam(c), "垃圾邮件"},
-			{findTrash(c), "已删除"},
+			{findBox(s, "spam"), "垃圾邮件"},
+			{findBox(s, "trash"), "已删除"},
 		}
 	}
 }
@@ -281,44 +464,52 @@ func hasAttr(m imap.MailboxInfo, attr string) bool {
 	return false
 }
 
-func findSpam(c *client.Client) string {
-	boxes := listMailboxes(c)
+// findBox locates the spam or trash mailbox: special-use flag first, then the
+// provider's known names, then a fuzzy match on the mailbox name.
+func findBox(s *session, kind string) string {
+	boxes := s.listOnce()
+	var want string
+	if kind == "spam" {
+		want = imap.JunkAttr
+	} else {
+		want = imap.TrashAttr
+	}
 	for _, m := range boxes {
-		if hasAttr(m, imap.JunkAttr) {
+		if hasAttr(m, want) {
 			return m.Name
 		}
 	}
-	for _, name := range []string{"[Gmail]/Spam", "[Google Mail]/Spam", "Spam", "Junk"} {
+	spamNames, trashNames := provider.MailboxCandidates(provider.Key(s.cred.Provider))
+	names := trashNames
+	if kind == "spam" {
+		names = spamNames
+	}
+	for _, name := range names {
 		for _, m := range boxes {
 			if strings.EqualFold(m.Name, name) {
 				return m.Name
 			}
 		}
 	}
-	return "[Gmail]/Spam"
-}
-
-func findTrash(c *client.Client) string {
-	boxes := listMailboxes(c)
+	// Fuzzy fallback: a mailbox whose label matches the wanted kind.
 	for _, m := range boxes {
-		if hasAttr(m, imap.TrashAttr) {
+		if mailboxLabel(m.Name) != "收件箱" && mailboxLabel(m.Name) == mailboxLabel(names[0]) {
 			return m.Name
 		}
 	}
-	for _, name := range []string{"[Gmail]/Trash", "[Google Mail]/Trash", "Trash", "Deleted Messages"} {
-		for _, m := range boxes {
-			if strings.EqualFold(m.Name, name) {
-				return m.Name
-			}
-		}
+	if kind == "spam" {
+		return "Spam"
 	}
-	return "[Gmail]/Trash"
+	return "Trash"
 }
 
 // Latest returns up to limit newest messages across the requested folder.
 func (f *Fetcher) Latest(ctx context.Context, cred Credentials, limit int, folder string) (FetchResult, error) {
 	start := time.Now()
-	res := FetchResult{Email: cred.Email}
+	res := FetchResult{Email: cred.Email, Provider: string(cred.Provider)}
+	if res.Provider == "" {
+		res.Provider = string(provider.Gmail)
+	}
 	if limit <= 0 {
 		limit = 10
 	}
@@ -326,34 +517,21 @@ func (f *Fetcher) Latest(ctx context.Context, cred Credentials, limit int, folde
 		limit = 100
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, f.cfg.Timeout)
-	defer cancel()
-
-	c, err := f.dial(ctx)
+	s, err := f.open(ctx, cred, f.cfg.Timeout)
 	if err != nil {
 		res.Error = err.Error()
 		res.FetchedAt = time.Now().Unix()
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res, err
 	}
-	defer func() {
-		c.Logout()
-		c.Terminate()
-	}()
+	defer s.close()
+	res.Host = s.host
 
-	if err := c.Login(cred.Email, cred.AppPassword); err != nil {
-		err = friendlyLoginErr(err)
-		res.Error = err.Error()
-		res.FetchedAt = time.Now().Unix()
-		res.DurationMS = time.Since(start).Milliseconds()
-		return res, err
-	}
-
-	var all []Summary
-	for _, box := range f.resolveMailboxes(c, folder) {
-		msgs, err := f.fetchMailbox(c, box, limit)
+	all := []Summary{}
+	for _, box := range f.resolveMailboxes(s, folder) {
+		msgs, err := f.fetchMailbox(s.c, box, limit)
 		if err != nil {
-			if len(all) == 0 {
+			if len(all) == 0 && res.Error == "" {
 				res.Error = fmt.Sprintf("%s: %v", box.label, err)
 			}
 			continue
@@ -366,6 +544,11 @@ func (f *Fetcher) Latest(ctx context.Context, cred Credentials, limit int, folde
 		all = all[:limit]
 	}
 	res.Messages = all
+	// A missing spam/trash folder is normal on some accounts: only report an
+	// error when nothing at all could be read.
+	if len(all) > 0 {
+		res.Error = ""
+	}
 	res.OK = res.Error == ""
 	res.FetchedAt = time.Now().Unix()
 	res.DurationMS = time.Since(start).Milliseconds()
@@ -395,7 +578,7 @@ func (f *Fetcher) fetchMailbox(c *client.Client, box mailboxTarget, limit int) (
 		imap.FetchEnvelope,
 		imap.FetchBodyStructure,
 	}
-	section := &imap.BodySectionName{BodyPartName: imap.BodyPartName{Specifier: imap.TextSpecifier}, Peek: true, Partial: []int{0, 2048}}
+	section := &imap.BodySectionName{BodyPartName: imap.BodyPartName{Specifier: imap.TextSpecifier}, Peek: true, Partial: []int{0, 4096}}
 	items = append(items, section.FetchItem())
 
 	ch := make(chan *imap.Message, 32)
@@ -446,9 +629,16 @@ func toSummary(msg *imap.Message, box mailboxTarget, section *imap.BodySectionNa
 		s.HasAttachmt = bodyHasAttachment(bs)
 	}
 	if lit := msg.GetBody(section); lit != nil {
-		if b, err := io.ReadAll(io.LimitReader(lit, 4096)); err == nil {
+		if b, err := io.ReadAll(io.LimitReader(lit, 16<<10)); err == nil {
 			s.Snippet = makeSnippet(string(b))
+			// Codes are searched in subject + cleaned preview text: the raw
+			// fragment contains MIME boundaries whose hex can look like codes.
+			preview := collapseWhitespace(htmlToText(stripMIMENoise(string(b))))
+			s.Codes = findCodes(s.Subject, preview)
 		}
+	}
+	if len(s.Codes) == 0 {
+		s.Codes = findCodes(s.Subject, s.Snippet)
 	}
 	return s
 }
@@ -471,14 +661,59 @@ func bodyHasAttachment(bs *imap.BodyStructure) bool {
 	return false
 }
 
+// makeSnippet builds the one-line preview shown in list views.
 func makeSnippet(raw string) string {
-	txt := htmlToText(raw)
-	txt = strings.Join(strings.Fields(txt), " ")
-	r := []rune(txt)
-	if len(r) > 200 {
-		return string(r[:200])
+	return truncateRunes(collapseWhitespace(htmlToText(stripMIMENoise(raw))), 200)
+}
+
+// collapseWhitespace joins all whitespace runs into single spaces.
+func collapseWhitespace(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// truncateRunes cuts a string to at most n runes.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	return txt
+	return string(r[:n])
+}
+
+// mimeNoiseRe matches lines that belong to the MIME framing rather than to the
+// message text: boundaries, part headers and encoding hints. The partial body
+// fetch used for snippets returns the raw wire format, so those lines would
+// otherwise dominate the preview.
+var mimeNoiseRe = regexp.MustCompile(`(?im)^\s*(-{2,}\S*|boundary\s*=.*|content-type\s*:.*|content-transfer-encoding\s*:.*|content-disposition\s*:.*|mime-version\s*:.*|charset\s*=.*|=+_[A-Za-z0-9_=-]+.*)$`)
+
+// mimeNoiseInlineRe removes header and boundary fragments that share a line
+// with real text, which happens when the partial body fetch starts in the
+// middle of a header block.
+var mimeNoiseInlineRe = regexp.MustCompile(`(?i)(-{2,}[=_A-Za-z0-9.-]{6,}|[=_-]{2,}Part_[A-Za-z0-9_=-]+|content-type\s*:[^\r\n]*(;[^\r\n]*)?|content-transfer-encoding\s*:[^\r\n]*|boundary\s*=\s*"[^"]*"|boundary\s*=\s*[^\s;]+|charset\s*=\s*"?[\w.-]+"?)`)
+
+func stripMIMENoise(raw string) string {
+	lower := strings.ToLower(raw)
+	if !strings.Contains(lower, "content-type") && !strings.Contains(lower, "boundary") &&
+		!strings.Contains(raw, "--=") && !strings.Contains(lower, "content-transfer-encoding") {
+		return raw
+	}
+	// Mail bodies use CRLF. Normalise first: the line-anchored patterns below
+	// only work with plain LF line endings.
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	// The partial fetch usually starts mid-header. Keep the part after the
+	// header block (the first blank line), then drop the remaining framing
+	// lines, and finally any framing fragments left inside text lines.
+	if idx := strings.Index(raw, "\n\n"); idx >= 0 {
+		head := raw[:idx]
+		if strings.Contains(strings.ToLower(head), "content-") || strings.Contains(head, "charset") {
+			raw = raw[idx+2:]
+		}
+	}
+	trimmed := mimeNoiseRe.ReplaceAllString(raw, "")
+	if strings.TrimSpace(trimmed) != "" {
+		raw = trimmed
+	}
+	raw = mimeNoiseInlineRe.ReplaceAllString(raw, " ")
+	return raw
 }
 
 func htmlToText(raw string) string {
@@ -504,25 +739,15 @@ func htmlToText(raw string) string {
 
 // Message fetches the full content of one message.
 func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string, uid uint32) (Detail, error) {
-	ctx, cancel := context.WithTimeout(ctx, f.cfg.Timeout)
-	defer cancel()
-
-	c, err := f.dial(ctx)
+	s, err := f.open(ctx, cred, f.cfg.Timeout)
 	if err != nil {
 		return Detail{}, err
 	}
-	defer func() {
-		c.Logout()
-		c.Terminate()
-	}()
-
-	if err := c.Login(cred.Email, cred.AppPassword); err != nil {
-		return Detail{}, friendlyLoginErr(err)
-	}
+	defer s.close()
 	if mailbox == "" {
 		mailbox = imap.InboxName
 	}
-	if _, err := c.Select(mailbox, true); err != nil {
+	if _, err := s.c.Select(mailbox, true); err != nil {
 		return Detail{}, fmt.Errorf("select %s: %w", mailbox, err)
 	}
 
@@ -533,7 +758,7 @@ func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string,
 
 	ch := make(chan *imap.Message, 4)
 	done := make(chan error, 1)
-	go func() { done <- c.UidFetch(seqset, items, ch) }()
+	go func() { done <- s.c.UidFetch(seqset, items, ch) }()
 
 	var msg *imap.Message
 	for m := range ch {
@@ -564,6 +789,7 @@ func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string,
 	if detail.Snippet == "" {
 		detail.Snippet = makeSnippet(detail.Text)
 	}
+	detail.Codes = findCodes(detail.Subject, detail.Text, detail.HTML, string(raw))
 	return detail, nil
 }
 

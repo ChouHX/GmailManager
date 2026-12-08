@@ -24,6 +24,8 @@ services:
       GM_FETCH_CONCURRENCY: "6"
       GM_FETCH_TIMEOUT_SECONDS: "60"
       GM_FETCH_LIMIT: "10"
+      # 可选：IMAP 走代理（GMX / mail.com 在部分网络下需要）
+      # GM_IMAP_PROXY: socks5://host.docker.internal:10808
       # ---- 会话 / HTTPS ----
       GM_SESSION_HOURS: "12"
       GM_COOKIE_SECURE: "false"

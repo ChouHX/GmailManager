@@ -1,6 +1,6 @@
 # Gmail Manager
 
-Gmail 账号管理与 IMAP 取件控制台。**React + shadcn/ui + KokonutUI + Tailwind CSS v4 + Go + SQLite**，前后端打包在同一个容器内，静态资源直接嵌入 Go 二进制。
+多服务商邮箱账号管理与 IMAP 取件控制台，支持 **Gmail / GMX / mail.com / WEB.DE**。**React + shadcn/ui + KokonutUI + Tailwind CSS v4 + Go + SQLite**，前后端打包在同一个容器内，静态资源直接嵌入 Go 二进制。
 
 ```
 ┌───────────────────────────────────────────────┐
@@ -23,14 +23,20 @@ Gmail 账号管理与 IMAP 取件控制台。**React + shadcn/ui + KokonutUI + T
 
 ## 功能
 
-### 1. 账号管理（表格）
-- 导入 / 导出，格式：`邮箱----密码----2FA密钥----应用专用密码`
+### 1. 账号管理（按服务商分标签的表格）
+- **Gmail / GMX / mail.com / WEB.DE 四个标签页**，每个标签是独立号池，标签上显示账号数量；搜索、分页、批量操作、清空号池都只作用于当前标签
+- 导入格式：
+  - Gmail：`邮箱----密码----2FA密钥----应用专用密码`
+  - GMX / mail.com / WEB.DE：`账号----密码`
+  - 也支持「自动识别服务商」开关：按邮箱域名把每行归入对应标签（gmx.com/.us/.de… → GMX，@mail.com → Mail.com，@web.de → WEB.DE，其余 → Gmail）
   - 兼容 `----`、Tab、`|`、`,` 分隔；忽略空行与 `#` 注释行
   - 导入支持「覆盖已存在账号」，逐行返回新增 / 更新 / 跳过 / 失败明细
+- 每个账号可单独指定 IMAP 服务器与端口（留空则用服务商默认地址）
+- Gmail 用应用专用密码登录 IMAP，GMX / mail.com / WEB.DE 用账号密码登录；取件密码列按服务商显示对应的那一列
 - 增删改查、按邮箱或备注搜索、分页（默认每页 10 条）、批量选择与批量删除
 - 导出全部或仅导出选中项
 - 内置 TOTP（RFC 6238）实时计算 2FA 验证码，30 秒自动刷新
-- 一键「验证 IMAP 登录」，直接确认应用专用密码是否可用
+- 一键「验证 IMAP 登录」，直接确认该服务商的凭据是否可用（Gmail 验证应用专用密码，其余验证账号密码）
 - **取件链接**：每个账号可生成免登录查看最新 10 封邮件的链接，不暴露账号密码/2FA/应用密码；支持批量生成并导出文本（未选账号时直接导出全部）
 - **清空号池**：一键删除全部账号（需输入「清空」二次确认），同时清理取件链接与轮询任务
 - 记录每个账号的最近取件时间、状态、最新邮件主题
@@ -40,7 +46,8 @@ Gmail 账号管理与 IMAP 取件控制台。**React + shadcn/ui + KokonutUI + T
 - 勾选账号后，批量取件只作用于所选账号
 - 每行最后一列 **取件** 按钮：获取该账号最新 10 封邮件，在 Dialog 中展示列表
 - 点击列表中的邮件 → 查看正文详情（HTML 安全净化渲染 / 纯文本切换 / 附件列表 / 复制全文）
-- 取件范围默认 **收件箱 + 垃圾箱（含已删除）**，可在页面顶部切换为仅收件箱 / 仅垃圾箱 / 仅已删除
+- 取件范围默认 **收件箱 + 垃圾箱（含已删除）**，可在页面顶部切换为仅收件箱 / 仅垃圾箱 / 仅已删除（各服务商文件夹名不同，后台自动识别）
+- 邮件列表直接标出 6 位验证码，点击即可复制；正文页顶部同样展示候选验证码
 - 批量取件时底部 KokonutUI **StatusIsland** 实时显示每个账号的结果，悬停/点击可展开完整列表
 - 失败原因直接显示在表格里，悬停可看完整错误
 
@@ -147,8 +154,9 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 | `GM_DATA_DIR` | `/data` | 数据目录 |
 | `GM_DB_PATH` | `/data/gmailmanager.db` | SQLite 路径 |
 | `GM_ADDR` | `:8080` | 监听地址 |
-| `GM_IMAP_HOST` | `imap.gmail.com` | IMAP 服务器 |
+| `GM_IMAP_HOST` | `imap.gmail.com` | 默认 IMAP 服务器（填默认值以外的地址会全局覆盖各服务商地址，配合中转/自建网关使用） |
 | `GM_IMAP_PORT` | `993` | IMAP TLS 端口 |
+| `GM_IMAP_PROXY` | 空 | IMAP 走代理，如 `socks5://127.0.0.1:10808`；GMX/mail.com 在国内常需代理 |
 | `GM_FETCH_CONCURRENCY` | `6` | 服务端并发取件上限 |
 | `GM_FETCH_TIMEOUT_SECONDS` | `60` | 单账号取件超时 |
 | `GM_FETCH_LIMIT` | `10` | 单账号默认取件数量 |
@@ -158,7 +166,10 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 
 ## 技术要点
 
-- **取件**：`github.com/emersion/go-imap` 直连 `imap.gmail.com:993`（TLS），登录后按 `\Junk` / `\Trash` 特殊用途标记自动定位垃圾箱与已删除目录，三个目录合并后按时间倒序截取。
+- **多服务商**：`internal/provider` 集中定义各服务商的 IMAP 地址、登录凭据与文件夹名；GMX 按域名在 `imap.gmx.net`（.de/.net/.at）与 `imap.gmx.com`（.com/.us）之间自动选择并可回退。
+- **取件**：`github.com/emersion/go-imap` 直连各服务商 IMAP（TLS），登录后优先用 `\Junk` / `\Trash` 特殊用途标记定位垃圾箱与已删除目录，没有标记时按各服务商的文件夹名（Spam / Spamverdacht / Trash / Gelöscht / Papierkorb…）匹配，三个目录合并后按时间倒序截取。
+- **验证码提取**：列表与正文都会扫描 6 位数字，带「验证码 / code / verification / OTP」等关键词附近的优先，过滤 000000 这类重复数字，前端可一键复制。
+- **IMAP 代理**：`GM_IMAP_PROXY` 支持 SOCKS5 / HTTP 代理（`golang.org/x/net/proxy`），适合 GMX / mail.com 需要代理的网络环境。
 - **邮件正文**：`go-message` 解析 MIME（自动处理非 UTF-8 字符集），HTML 经 `bluemonday` 白名单净化后才交给前端渲染，移除脚本与事件属性。
 - **凭据安全**：密码、2FA 密钥、应用专用密码均以 AES-256-GCM 加密入库；列表接口只返回掩码，绝不回传明文。
 - **会话**：HMAC-SHA256 签名的 HttpOnly Cookie，登录失败 5 次锁定 5 分钟。

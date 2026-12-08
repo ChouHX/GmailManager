@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"gmailmanager/internal/provider"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -23,10 +25,14 @@ var ErrDuplicate = errors.New("duplicate email")
 type Account struct {
 	ID          int64  `json:"id"`
 	Email       string `json:"email"`
+	Provider    string `json:"provider"`
 	Password    string `json:"password"`
 	TOTPSecret  string `json:"totpSecret"`
 	AppPassword string `json:"appPassword"`
 	Note        string `json:"note"`
+	// IMAPHost / IMAPPort override the provider defaults when set.
+	IMAPHost string `json:"imapHost"`
+	IMAPPort int    `json:"imapPort"`
 
 	LastFetchAt      int64  `json:"lastFetchAt"`
 	LastFetchStatus  string `json:"lastFetchStatus"`
@@ -72,6 +78,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.backfillProviders(false); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -86,10 +96,13 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS accounts (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+	provider TEXT NOT NULL DEFAULT 'gmail',
 	password_enc TEXT NOT NULL DEFAULT '',
 	totp_enc TEXT NOT NULL DEFAULT '',
 	app_password_enc TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
+	imap_host TEXT NOT NULL DEFAULT '',
+	imap_port INTEGER NOT NULL DEFAULT 0,
 	last_fetch_at INTEGER NOT NULL DEFAULT 0,
 	last_fetch_status TEXT NOT NULL DEFAULT '',
 	last_fetch_error TEXT NOT NULL DEFAULT '',
@@ -142,19 +155,79 @@ CREATE INDEX IF NOT EXISTS idx_watches_enabled ON watches(enabled);
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	// Additive migration for databases created before last_fetch_seen existed.
-	if err := s.addColumnIfMissing("accounts", "last_fetch_seen", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
+	// Additive migrations for databases created by older versions.
+	additive := [][3]string{
+		{"accounts", "last_fetch_seen", "INTEGER NOT NULL DEFAULT 0"},
+		{"accounts", "provider", "TEXT NOT NULL DEFAULT 'gmail'"},
+		{"accounts", "imap_host", "TEXT NOT NULL DEFAULT ''"},
+		{"accounts", "imap_port", "INTEGER NOT NULL DEFAULT 0"},
 	}
-	return nil
+	providerAdded := false
+	for _, c := range additive {
+		added, err := s.addColumnIfMissing(c[0], c[1], c[2])
+		if err != nil {
+			return err
+		}
+		if added && c[1] == "provider" {
+			providerAdded = true
+		}
+	}
+	// A database from before multi-provider support: classify every existing
+	// row once from its domain, otherwise all of them would look like Gmail.
+	if providerAdded {
+		return s.backfillProviders(true)
+	}
+	return s.backfillProviders(false)
 }
 
-func (s *Store) addColumnIfMissing(table, column, definition string) error {
-	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+// backfillProviders fills the provider column of rows created before the
+// column existed. Detection is domain-based, so it needs no network access.
+// When all is true every row is re-classified (one-time legacy migration);
+// otherwise only rows still holding an empty value are touched.
+func (s *Store) backfillProviders(all bool) error {
+	query := `SELECT id, email FROM accounts WHERE provider = '' OR provider IS NULL`
+	if all {
+		query = `SELECT id, email FROM accounts`
+	}
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	type pending struct {
+		id    int64
+		email string
+	}
+	var todo []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.email); err != nil {
+			return err
+		}
+		todo = append(todo, p)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, p := range todo {
+		key := provider.Detect(p.email)
+		if key == "" {
+			key = provider.Gmail
+		}
+		if _, err := s.db.Exec(`UPDATE accounts SET provider = ? WHERE id = ?`, string(key), p.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addColumnIfMissing adds a column and reports whether it was actually added.
+func (s *Store) addColumnIfMissing(table, column, definition string) (bool, error) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	present := false
 	for rows.Next() {
 		var (
 			cid     int
@@ -165,20 +238,28 @@ func (s *Store) addColumnIfMissing(table, column, definition string) error {
 			pk      int
 		)
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return err
+			rows.Close()
+			return false, err
 		}
 		if strings.EqualFold(name, column) {
-			return nil
+			present = true
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		rows.Close()
+		return false, err
 	}
-	_, err = s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
-	return err
+	rows.Close()
+	if present {
+		return false, nil
+	}
+	if _, err := s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-const accountColumns = `id, email, password_enc, totp_enc, app_password_enc, note,
+const accountColumns = `id, email, provider, password_enc, totp_enc, app_password_enc, note, imap_host, imap_port,
 	last_fetch_at, last_fetch_status, last_fetch_error, last_fetch_subject, last_fetch_from, last_fetch_date, last_fetch_seen,
 	created_at, updated_at`
 
@@ -188,9 +269,12 @@ type scanner interface {
 
 func scanAccount(row scanner) (Account, error) {
 	var a Account
-	err := row.Scan(&a.ID, &a.Email, &a.Password, &a.TOTPSecret, &a.AppPassword, &a.Note,
+	err := row.Scan(&a.ID, &a.Email, &a.Provider, &a.Password, &a.TOTPSecret, &a.AppPassword, &a.Note, &a.IMAPHost, &a.IMAPPort,
 		&a.LastFetchAt, &a.LastFetchStatus, &a.LastFetchError, &a.LastFetchSubject, &a.LastFetchFrom, &a.LastFetchDate, &a.LastFetchSeen,
 		&a.CreatedAt, &a.UpdatedAt)
+	if a.Provider == "" {
+		a.Provider = string(provider.Gmail)
+	}
 	return a, err
 }
 
@@ -199,6 +283,8 @@ type ListParams struct {
 	Page     int
 	PageSize int
 	Query    string
+	// Provider limits the list to one mail provider. Empty means all of them.
+	Provider string
 }
 
 // Normalize clamps pagination values.
@@ -218,12 +304,20 @@ func (p *ListParams) Normalize() {
 // List returns a page of accounts plus the total count.
 func (s *Store) List(ctx context.Context, p ListParams) ([]Account, int, error) {
 	p.Normalize()
-	where := ""
+	var conds []string
 	var args []any
 	if p.Query != "" {
-		where = " WHERE email LIKE ? OR note LIKE ?"
+		conds = append(conds, "(email LIKE ? OR note LIKE ?)")
 		like := "%" + p.Query + "%"
 		args = append(args, like, like)
+	}
+	if p.Provider != "" {
+		conds = append(conds, "provider = ?")
+		args = append(args, p.Provider)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
 	}
 	var total int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM accounts"+where, args...).Scan(&total); err != nil {
@@ -309,9 +403,10 @@ func (s *Store) GetMany(ctx context.Context, ids []int64) ([]Account, error) {
 func (s *Store) Create(ctx context.Context, a Account) (int64, error) {
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO accounts (email, password_enc, totp_enc, app_password_enc, note, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		normalizeEmail(a.Email), a.Password, a.TOTPSecret, a.AppPassword, a.Note, now, now)
+		`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, note, imap_host, imap_port, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.Note,
+		a.IMAPHost, a.IMAPPort, now, now)
 	if err != nil {
 		if isUniqueErr(err) {
 			return 0, ErrDuplicate
@@ -324,9 +419,11 @@ func (s *Store) Create(ctx context.Context, a Account) (int64, error) {
 // Update writes the editable fields of an account.
 func (s *Store) Update(ctx context.Context, a Account) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE accounts SET email = ?, password_enc = ?, totp_enc = ?, app_password_enc = ?, note = ?, updated_at = ?
+		`UPDATE accounts SET email = ?, provider = ?, password_enc = ?, totp_enc = ?, app_password_enc = ?, note = ?,
+		 imap_host = ?, imap_port = ?, updated_at = ?
 		 WHERE id = ?`,
-		normalizeEmail(a.Email), a.Password, a.TOTPSecret, a.AppPassword, a.Note, time.Now().Unix(), a.ID)
+		normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.Note,
+		a.IMAPHost, a.IMAPPort, time.Now().Unix(), a.ID)
 	if err != nil {
 		if isUniqueErr(err) {
 			return ErrDuplicate
@@ -386,14 +483,36 @@ func (s *Store) DeleteMany(ctx context.Context, ids []int64) (int64, error) {
 // ClearAccounts removes every account together with their share links and
 // watch tasks. It returns the number of deleted accounts.
 func (s *Store) ClearAccounts(ctx context.Context) (int64, error) {
+	return s.ClearAccountsByProvider(ctx, "")
+}
+
+// ClearAccountsByProvider removes accounts of one provider (empty = all)
+// together with their share links and watch tasks.
+func (s *Store) ClearAccountsByProvider(ctx context.Context, providerKey string) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	for _, q := range []string{"DELETE FROM fetch_links", "DELETE FROM watches", "DELETE FROM accounts"} {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
+	if providerKey == "" {
+		for _, q := range []string{"DELETE FROM fetch_links", "DELETE FROM watches", "DELETE FROM accounts"} {
+			if _, err := tx.ExecContext(ctx, q); err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		key := NormalizeProvider(providerKey)
+		idsQuery := "SELECT id FROM accounts WHERE provider = ?"
+		for _, child := range []string{
+			"DELETE FROM fetch_links WHERE account_id IN (" + idsQuery + ")",
+			"DELETE FROM watches WHERE account_id IN (" + idsQuery + ")",
+		} {
+			if _, err := tx.ExecContext(ctx, child, key); err != nil {
+				return 0, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM accounts WHERE provider = ?", key); err != nil {
 			return 0, err
 		}
 	}
@@ -416,9 +535,10 @@ func (s *Store) Upsert(ctx context.Context, a Account, overwrite bool) (bool, er
 	}
 	if errors.Is(err, ErrNotFound) {
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO accounts (email, password_enc, totp_enc, app_password_enc, note, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			normalizeEmail(a.Email), a.Password, a.TOTPSecret, a.AppPassword, a.Note, now, now); err != nil {
+			`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, note, imap_host, imap_port, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.Note,
+			a.IMAPHost, a.IMAPPort, now, now); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -427,9 +547,11 @@ func (s *Store) Upsert(ctx context.Context, a Account, overwrite bool) (bool, er
 		return false, nil
 	}
 	_, err = s.db.ExecContext(ctx,
-		`UPDATE accounts SET password_enc = ?, totp_enc = ?, app_password_enc = ?, note = ?, updated_at = ?
+		`UPDATE accounts SET provider = ?, password_enc = ?, totp_enc = ?, app_password_enc = ?, note = ?,
+		 imap_host = ?, imap_port = ?, updated_at = ?
 		 WHERE id = ?`,
-		a.Password, a.TOTPSecret, a.AppPassword, coalesce(a.Note, existing.Note), now, existing.ID)
+		NormalizeProvider(coalesceProvider(a.Provider, existing.Provider)), a.Password, a.TOTPSecret, a.AppPassword,
+		coalesce(a.Note, existing.Note), coalesce(a.IMAPHost, existing.IMAPHost), a.IMAPPort, now, existing.ID)
 	return false, err
 }
 
@@ -469,6 +591,8 @@ type Stats struct {
 	FetchOK      int `json:"fetchOk"`
 	FetchFailed  int `json:"fetchFailed"`
 	FetchedToday int `json:"fetchedToday"`
+	// ByProvider maps a provider key to its account count.
+	ByProvider map[string]int `json:"byProvider"`
 }
 
 // Stats aggregates counters for the UI header.
@@ -483,7 +607,23 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	if err != nil {
 		return st, err
 	}
-	return st, nil
+	st.ByProvider = map[string]int{}
+	rows, err := s.db.QueryContext(ctx, `SELECT provider, COUNT(*) FROM accounts GROUP BY provider`)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			key string
+			n   int
+		)
+		if err := rows.Scan(&key, &n); err != nil {
+			return st, err
+		}
+		st.ByProvider[NormalizeProvider(key)] = n
+	}
+	return st, rows.Err()
 }
 
 func startOfToday() int64 {
@@ -492,6 +632,23 @@ func startOfToday() int64 {
 }
 
 func normalizeEmail(email string) string { return strings.ToLower(strings.TrimSpace(email)) }
+
+// normalizeProvider validates a provider key, defaulting to Gmail.
+// NormalizeProvider validates a provider key, defaulting to Gmail.
+func NormalizeProvider(p string) string {
+	key := provider.Key(strings.TrimSpace(strings.ToLower(p)))
+	if !provider.Valid(key) {
+		return string(provider.Gmail)
+	}
+	return string(key)
+}
+
+func coalesceProvider(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
 
 func coalesce(a, b string) string {
 	if strings.TrimSpace(a) != "" {
@@ -551,4 +708,41 @@ func ParseImportLine(line string) (fields []string, ok bool) {
 // FormatExportLine renders a credential row in the import format.
 func FormatExportLine(email, password, totp, appPassword string) string {
 	return fmt.Sprintf("%s----%s----%s----%s", email, password, totp, appPassword)
+}
+
+// ParseSimpleLine parses the two-field `账号----密码` format used by the
+// non-Gmail providers (GMX / mail.com / WEB.DE). Extra trailing fields are
+// ignored; the first field must look like an address.
+func ParseSimpleLine(line string) (email, password string, ok bool) {
+	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", "", false
+	}
+	sep := "----"
+	if !strings.Contains(line, sep) {
+		switch {
+		case strings.Contains(line, "\t"):
+			sep = "\t"
+		case strings.Contains(line, "|"):
+			sep = "|"
+		case strings.Contains(line, ","):
+			sep = ","
+		default:
+			return "", "", false
+		}
+	}
+	parts := strings.Split(line, sep)
+	if len(parts) < 2 {
+		return "", "", false
+	}
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	if parts[0] == "" || !strings.Contains(parts[0], "@") {
+		return "", "", false
+	}
+	if parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }

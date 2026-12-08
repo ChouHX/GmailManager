@@ -101,6 +101,14 @@ export function MessageDialog({
     }
   }
 
+  /** Copies the most likely verification code of the open (or first) message. */
+  const copyCode = async (codes?: string[]) => {
+    const code = codes?.[0]
+    if (!code) return
+    const ok = await copyText(code)
+    toast(ok ? `验证码 ${code} 已复制` : '复制失败', ok ? 'success' : 'error')
+  }
+
   const copyAll = async () => {
     if (!detail) return
     const text = [
@@ -190,14 +198,19 @@ export function MessageDialog({
 
             <div className="flex-1 overflow-auto">
               {loading && (
-                <Loader title="正在通过 IMAP 取件…" subtitle="连接 Gmail 并读取邮件" size="sm" className="py-10" />
+                <Loader
+                  title="正在通过 IMAP 取件…"
+                  subtitle="连接邮件服务器并读取邮件"
+                  size="sm"
+                  className="py-10"
+                />
               )}
               {!loading && messages.length === 0 && !error && (
                 <div className="flex flex-col items-center gap-1 px-4 py-14 text-center">
                   <Inbox className="mb-1 size-6 text-muted-foreground/40" />
                   <p className="text-[12.5px] font-medium">没有邮件</p>
                   <p className="text-[10.5px] text-muted-foreground">
-                    该账号在所选范围内暂无邮件，或应用专用密码无效
+                    该账号在所选范围内暂无邮件，或密码无效
                   </p>
                 </div>
               )}
@@ -248,9 +261,45 @@ export function MessageDialog({
                       >
                         {msg.subject || '(无主题)'}
                       </span>
-                      <span className="mt-0.5 block truncate text-[10.5px] text-muted-foreground/80">
-                        {msg.snippet || msg.to || '—'}
-                      </span>
+                      {msg.codes && msg.codes.length > 0 ? (
+                        <span className="mt-1 flex flex-wrap items-center gap-1">
+                          {msg.codes.slice(0, 3).map((code, ci) => (
+                            <span
+                              key={code}
+                              className={cn(
+                                'rounded border px-1 py-px font-mono text-[11px] tabular-nums',
+                                ci === 0
+                                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                                  : 'border-border bg-muted/60 text-muted-foreground',
+                              )}
+                            >
+                              {code}
+                            </span>
+                          ))}
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void copyCode(msg.codes)
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.stopPropagation()
+                                void copyCode(msg.codes)
+                              }
+                            }}
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-px text-[10px] text-primary hover:bg-primary/8"
+                          >
+                            <Copy className="size-2.5" />
+                            复制
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="mt-0.5 block truncate text-[10.5px] text-muted-foreground/80">
+                          {msg.snippet || msg.to || '—'}
+                        </span>
+                      )}
                     </span>
                   </motion.button>
                 ))}
@@ -311,6 +360,27 @@ function MessageDetailView({
           <MetaRow label="位置" value={`${detail.folderLabel || ''} · ${formatBytes(detail.size)}`} />
         </div>
       </div>
+
+      {detail.codes && detail.codes.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-border bg-emerald-500/[0.06] px-4 py-2">
+          <span className="text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+            验证码
+          </span>
+          {detail.codes.map((code, i) => (
+            <span
+              key={code}
+              className={cn(
+                'rounded border px-1.5 py-0.5 font-mono text-[12.5px] tabular-nums',
+                i === 0
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : 'border-border bg-muted/60 text-muted-foreground',
+              )}
+            >
+              {code}
+            </span>
+          ))}
+        </div>
+      )}
 
       {attachments.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 border-b border-border px-4 py-2">

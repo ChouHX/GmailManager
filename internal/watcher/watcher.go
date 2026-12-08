@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gmailmanager/internal/imapx"
+	"gmailmanager/internal/mailauth"
 	"gmailmanager/internal/matcher"
 	"gmailmanager/internal/notify"
 	"gmailmanager/internal/secret"
@@ -218,16 +219,11 @@ func (w *Watcher) RunNow(ctx context.Context, task store.Watch) (RunResult, erro
 		if err := ctx.Err(); err != nil {
 			break
 		}
-		appPass, err := w.box.Decrypt(acc.AppPassword)
+		cred, err := mailauth.Resolve(w.box, acc)
 		if err != nil {
-			res.Skipped = append(res.Skipped, acc.Email+"（解密失败）")
+			res.Skipped = append(res.Skipped, acc.Email+"（"+err.Error()+"）")
 			continue
 		}
-		if strings.TrimSpace(appPass) == "" {
-			res.Skipped = append(res.Skipped, acc.Email+"（无应用专用密码）")
-			continue
-		}
-		cred := imapx.Credentials{Email: acc.Email, AppPassword: strings.ReplaceAll(appPass, " ", "")}
 		fetchRes, err := w.fetcher.Latest(ctx, cred, MessageLimit, folder)
 		if err != nil && fetchRes.Error == "" {
 			fetchRes.Error = err.Error()

@@ -20,6 +20,9 @@ type Config struct {
 	SessionTTL    time.Duration
 	IMAPHost      string
 	IMAPPort      int
+	// IMAPProxyURL routes IMAP traffic through a SOCKS5/HTTP proxy, e.g.
+	// socks5://127.0.0.1:10808. Empty means direct.
+	IMAPProxyURL string
 	// PlaintextIMAP disables TLS for IMAP. Only for local tests.
 	PlaintextIMAP    bool
 	FetchConcurrency int
@@ -72,6 +75,7 @@ func Load() Config {
 		SessionTTL:       time.Duration(envInt("GM_SESSION_HOURS", 12)) * time.Hour,
 		IMAPHost:         env("GM_IMAP_HOST", "imap.gmail.com"),
 		IMAPPort:         envInt("GM_IMAP_PORT", 993),
+		IMAPProxyURL:     env("GM_IMAP_PROXY", ""),
 		PlaintextIMAP:    envBool("GM_IMAP_PLAINTEXT", false),
 		FetchConcurrency: envInt("GM_FETCH_CONCURRENCY", 6),
 		FetchTimeout:     time.Duration(envInt("GM_FETCH_TIMEOUT_SECONDS", 60)) * time.Second,
