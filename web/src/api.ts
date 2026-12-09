@@ -184,8 +184,14 @@ export const api = {
   /** Wipes the whole account pool (accounts, share links and watch tasks). */
   clearAccounts: (confirm: string, provider?: string) =>
     request<{ deleted: number }>('/api/accounts/clear', json({ confirm, provider })),
-  importAccounts: (content: string, overwrite: boolean, provider?: string) =>
-    request<ImportResult>('/api/accounts/import', json({ content, overwrite, provider })),
+  importAccounts: (content: string, overwrite: boolean, provider?: string, note?: string) =>
+    request<ImportResult>('/api/accounts/import', json({ content, overwrite, provider, note })),
+  /**
+   * Batch note (备注). Pass `ids` for a selection, or `provider` to label a
+   * whole tab. An empty note clears it.
+   */
+  bulkNotes: (input: { ids?: number[]; provider?: string; note: string }) =>
+    request<{ updated: number }>('/api/accounts/notes', json(input)),
   providers: () => request<{ items: Provider[] }>('/api/providers'),
   exportUrl: (ids?: number[]) =>
     ids && ids.length ? `/api/accounts/export?ids=${ids.join(',')}` : '/api/accounts/export',

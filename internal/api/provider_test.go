@@ -385,3 +385,100 @@ func TestRevealSecret(t *testing.T) {
 		}
 	}
 }
+
+// TestBulkNotes covers the batch 备注 feature: import-time note and the
+// selection-based / provider-wide note endpoints.
+func TestBulkNotes(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	// 1) Import with a batch note.
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "a@gmx.net----p1\nb@gmx.us----p2\nc@mail.com----p3",
+		"note":    "2026-01 批次",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var page struct {
+		Items []struct {
+			ID    int64  `json:"id"`
+			Email string `json:"email"`
+			Note  string `json:"note"`
+		} `json:"items"`
+	}
+	_, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10", nil)
+	_ = json.Unmarshal(body, &page)
+	if len(page.Items) != 3 {
+		t.Fatalf("expected 3 accounts: %s", body)
+	}
+	for _, it := range page.Items {
+		if it.Note != "2026-01 批次" {
+			t.Errorf("%s note = %q, want the batch note", it.Email, it.Note)
+		}
+	}
+
+	// 2) Batch note on an explicit selection (list is newest-first).
+	byEmail := map[string]int64{}
+	for _, it := range page.Items {
+		byEmail[it.Email] = it.ID
+	}
+	ids := []int64{byEmail["a@gmx.net"], byEmail["b@gmx.us"]}
+	code, body = e.do(t, "POST", "/api/accounts/notes", map[string]any{"ids": ids, "note": "  重点号  "})
+	if code != 200 {
+		t.Fatalf("notes: %d %s", code, body)
+	}
+	var res struct {
+		Updated int64 `json:"updated"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Updated != 2 {
+		t.Fatalf("updated = %d, want 2: %s", res.Updated, body)
+	}
+
+	_, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10", nil)
+	_ = json.Unmarshal(body, &page)
+	for _, it := range page.Items {
+		want := "重点号"
+		if it.Email == "c@mail.com" {
+			want = "2026-01 批次"
+		}
+		if it.Note != want {
+			t.Errorf("%s note = %q, want %q", it.Email, it.Note, want)
+		}
+	}
+
+	// 3) Provider-wide note (the "select whole tab" case).
+	code, body = e.do(t, "POST", "/api/accounts/notes", map[string]any{
+		"provider": "gmx", "note": "GMX 专用",
+	})
+	_ = json.Unmarshal(body, &res)
+	if code != 200 || res.Updated != 2 {
+		t.Fatalf("provider notes: %d %s", code, body)
+	}
+
+	// 4) Empty note clears it.
+	code, body = e.do(t, "POST", "/api/accounts/notes", map[string]any{"provider": "gmx", "note": "   "})
+	_ = json.Unmarshal(body, &res)
+	if code != 200 || res.Updated != 2 {
+		t.Fatalf("clear notes: %d %s", code, body)
+	}
+	_, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10&provider=gmx", nil)
+	_ = json.Unmarshal(body, &page)
+	for _, it := range page.Items {
+		if it.Note != "" {
+			t.Errorf("%s note = %q, want empty", it.Email, it.Note)
+		}
+	}
+
+	// 5) No selection and no provider is rejected.
+	if code, _ := e.do(t, "POST", "/api/accounts/notes", map[string]any{"note": "x"}); code != 400 {
+		t.Fatalf("empty target should be 400, got %d", code)
+	}
+
+	// 6) Overlong note is rejected.
+	long := strings.Repeat("备", 501)
+	if code, _ := e.do(t, "POST", "/api/accounts/notes", map[string]any{"ids": ids, "note": long}); code != 400 {
+		t.Fatalf("overlong note should be 400, got %d", code)
+	}
+}

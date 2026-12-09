@@ -437,6 +437,38 @@ func (s *Store) Update(ctx context.Context, a Account) error {
 	return nil
 }
 
+// SetNotes writes the same note to many accounts. An empty note clears it.
+// It returns the number of rows that actually changed.
+func (s *Store) SetNotes(ctx context.Context, ids []int64, note string) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	holders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, strings.TrimSpace(note), time.Now().Unix())
+	for i, id := range ids {
+		holders[i] = "?"
+		args = append(args, id)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE accounts SET note = ?, updated_at = ? WHERE id IN (`+strings.Join(holders, ",")+`)`, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetNotesByProvider writes the same note to every account of one provider.
+func (s *Store) SetNotesByProvider(ctx context.Context, providerKey, note string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE accounts SET note = ?, updated_at = ? WHERE provider = ?`,
+		strings.TrimSpace(note), time.Now().Unix(), NormalizeProvider(providerKey))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // Delete removes one account.
 func (s *Store) Delete(ctx context.Context, id int64) error {
 	if err := s.DeleteLinksForAccount(ctx, id); err != nil {

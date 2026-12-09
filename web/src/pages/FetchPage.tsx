@@ -23,7 +23,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Pagination } from '@/components/ui/pagination'
+import { Pagination, PAGE_SIZE_OPTIONS } from '@/components/ui/pagination'
 import { Separator } from '@/components/ui/separator'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
@@ -46,6 +46,15 @@ import { StatusIsland, type IslandTask } from '@/components/kokonutui/status-isl
 
 const CONCURRENCY = 5
 
+/** localStorage key so the chosen page size survives reloads. */
+const PAGE_SIZE_KEY = 'gm.fetch.pageSize'
+const DEFAULT_PAGE_SIZE = 10
+
+function readPageSize(): number {
+  const raw = Number(localStorage.getItem(PAGE_SIZE_KEY))
+  return PAGE_SIZE_OPTIONS.includes(raw) ? raw : DEFAULT_PAGE_SIZE
+}
+
 /** Whether an account has the credential its provider needs for IMAP. */
 function hasSecret(row: Account): boolean {
   return row.provider === 'gmail' ? row.hasAppPassword : row.hasPassword || row.hasAppPassword
@@ -63,7 +72,7 @@ export function FetchPage() {
   const [rows, setRows] = useState<Account[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(10)
+  const [pageSize, setPageSize] = useState(readPageSize)
   const [query, setQuery] = useState('')
   const [searchInput, setSearchInput] = useState('')
   const [loading, setLoading] = useState(true)
@@ -129,6 +138,10 @@ export function FetchPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  useEffect(() => {
+    localStorage.setItem(PAGE_SIZE_KEY, String(pageSize))
+  }, [pageSize])
 
   // Debounced search; skipped on mount so a quick page change is not undone.
   const firstSearchRun = useRef(true)
@@ -626,24 +639,20 @@ export function FetchPage() {
         </Table>
 
         <div className="flex flex-col items-center gap-2 border-t border-border px-3 py-2 sm:flex-row sm:justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-[10.5px] text-muted-foreground">
-              第 {page} / {pageCount} 页 · 共 {total} 条
-            </span>
-            <Select value={String(pageSize)} onValueChange={(v) => { setPageSize(Number(v)); setPage(1) }}>
-              <SelectTrigger size="sm" className="h-6 w-[86px] text-[11px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {[10, 20, 50].map((n) => (
-                  <SelectItem key={n} value={String(n)} className="text-[11px]">
-                    每页 {n}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <Pagination page={page} pageCount={pageCount} onChange={setPage} />
+          <span className="text-[10.5px] text-muted-foreground">
+            第 {page} / {pageCount} 页
+          </span>
+          <Pagination
+            page={page}
+            pageCount={pageCount}
+            onChange={setPage}
+            pageSize={pageSize}
+            onPageSizeChange={(size) => {
+              setPageSize(size)
+              setPage(1)
+            }}
+            total={total}
+          />
         </div>
       </div>
 

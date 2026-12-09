@@ -108,6 +108,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/accounts/batch-delete", s.auth(s.handleBatchDelete))
 	mux.HandleFunc("POST /api/accounts/clear", s.auth(s.handleClearAccounts))
 	mux.HandleFunc("POST /api/accounts/import", s.auth(s.handleImport))
+	mux.HandleFunc("POST /api/accounts/notes", s.auth(s.handleBulkNotes))
 	mux.HandleFunc("GET /api/accounts/export", s.auth(s.handleExport))
 	mux.HandleFunc("POST /api/accounts/{id}/verify", s.auth(s.handleVerify))
 	mux.HandleFunc("GET /api/accounts/{id}/totp", s.auth(s.handleTOTP))

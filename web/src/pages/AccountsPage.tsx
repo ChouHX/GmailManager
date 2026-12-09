@@ -16,6 +16,7 @@ import {
   Eraser,
   Download,
   ExternalLink,
+  StickyNote,
 } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
@@ -39,7 +40,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Pagination } from '@/components/ui/pagination'
+import { Pagination, PAGE_SIZE_OPTIONS } from '@/components/ui/pagination'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import {
   Table,
@@ -59,7 +60,14 @@ import {
 } from '@/components/ui/dialog'
 import Loader from '@/components/kokonutui/loader'
 
-const PAGE_SIZE = 10
+/** localStorage key so the chosen page size survives reloads. */
+const PAGE_SIZE_KEY = 'gm.accounts.pageSize'
+const DEFAULT_PAGE_SIZE = 10
+
+function readPageSize(): number {
+  const raw = Number(localStorage.getItem(PAGE_SIZE_KEY))
+  return PAGE_SIZE_OPTIONS.includes(raw) ? raw : DEFAULT_PAGE_SIZE
+}
 
 /** Confirmation phrase required by the backend for the destructive clear. */
 const CLEAR_PHRASE = '清空'
@@ -76,6 +84,7 @@ export function AccountsPage() {
   const [rows, setRows] = useState<Account[]>([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(readPageSize)
   const [query, setQuery] = useState('')
   const [searchInput, setSearchInput] = useState('')
   const [loading, setLoading] = useState(true)
@@ -93,6 +102,8 @@ export function AccountsPage() {
   const [linkFor, setLinkFor] = useState<Account | null>(null)
   const [linkBusy, setLinkBusy] = useState(false)
   const [bulkLinkBusy, setBulkLinkBusy] = useState(false)
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [noteScope, setNoteScope] = useState<'selected' | 'tab'>('selected')
   const [totpFor, setTotpFor] = useState<Account | null>(null)
   const [totp, setTotp] = useState<{ code: string; remaining: number } | null>(null)
 
@@ -101,7 +112,7 @@ export function AccountsPage() {
   const [activeProvider, setActiveProvider] = useState<ProviderKey>('gmail')
   const [activeTotals, setActiveTotals] = useState<Record<string, number>>({})
 
-  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
+  const pageCount = Math.max(1, Math.ceil(total / pageSize))
   const current = providers.find((p) => p.key === activeProvider) ?? null
   const totalAll = providers.reduce((sum, p) => sum + (activeTotals[p.key] ?? 0), 0)
 
@@ -132,7 +143,7 @@ export function AccountsPage() {
     if (!opts?.silent) setLoading(true)
     setError('')
     try {
-      const res = await api.listAccounts(page, PAGE_SIZE, query, activeProvider)
+      const res = await api.listAccounts(page, pageSize, query, activeProvider)
       if (seq !== loadSeq.current) return
       setRows(res.items ?? [])
       setTotal(res.total)
@@ -153,7 +164,17 @@ export function AccountsPage() {
   useEffect(() => {
     void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, query, activeProvider])
+  }, [page, pageSize, query, activeProvider])
+
+  // Remember the page size for the next visit.
+  useEffect(() => {
+    localStorage.setItem(PAGE_SIZE_KEY, String(pageSize))
+  }, [pageSize])
+
+  const changePageSize = (size: number) => {
+    setPageSize(size)
+    setPage(1)
+  }
 
   // Switching tabs resets pagination and the selection of the previous tab.
   const switchProvider = (key: string) => {
@@ -376,6 +397,18 @@ export function AccountsPage() {
             <Button
               variant="outline"
               size="sm"
+              disabled={total === 0}
+              onClick={() => {
+                setNoteScope('tab')
+                setNoteOpen(true)
+              }}
+            >
+              <StickyNote className="size-3.5" />
+              批量备注
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               className="text-destructive hover:text-destructive"
               disabled={total === 0}
               onClick={() => {
@@ -462,6 +495,17 @@ export function AccountsPage() {
                     <Link2 className="size-3" />
                   )}
                   导出所选链接
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setNoteScope('selected')
+                    setNoteOpen(true)
+                  }}
+                >
+                  <StickyNote className="size-3" />
+                  批量备注
                 </Button>
                 <Button variant="outline" size="xs" className="text-destructive" onClick={() => setBulkDelete(true)}>
                   <Trash2 className="size-3" />
@@ -704,9 +748,16 @@ export function AccountsPage() {
 
         <div className="flex flex-col items-center gap-2 border-t border-border px-3 py-2 sm:flex-row sm:justify-between">
           <span className="text-[10.5px] text-muted-foreground">
-            第 {page} / {pageCount} 页 · 共 {total} 条 · 每页 {PAGE_SIZE} 条
+            第 {page} / {pageCount} 页
           </span>
-          <Pagination page={page} pageCount={pageCount} onChange={setPage} />
+          <Pagination
+            page={page}
+            pageCount={pageCount}
+            onChange={setPage}
+            pageSize={pageSize}
+            onPageSizeChange={changePageSize}
+            total={total}
+          />
         </div>
       </div>
 
@@ -719,6 +770,17 @@ export function AccountsPage() {
           void load({ silent: true })
           void loadProviders()
         }}
+      />
+
+      <NoteDialog
+        open={noteOpen}
+        scope={noteScope}
+        selectedCount={selected.length}
+        provider={current}
+        tabTotal={total}
+        selectedIds={selected}
+        onClose={() => setNoteOpen(false)}
+        onDone={() => void load({ silent: true })}
       />
 
       <ImportDialog
@@ -1033,6 +1095,118 @@ function TotpDialog({
   )
 }
 
+/** Batch 备注 dialog: labels a selection, or every account of the active tab. */
+function NoteDialog({
+  open,
+  scope,
+  selectedCount,
+  provider,
+  tabTotal,
+  selectedIds,
+  onClose,
+  onDone,
+}: {
+  open: boolean
+  scope: 'selected' | 'tab'
+  selectedCount: number
+  provider: Provider | null
+  tabTotal: number
+  selectedIds: number[]
+  onClose: () => void
+  onDone: () => void
+}) {
+  const { toast } = useToast()
+  const [note, setNote] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (open) {
+      setNote('')
+      setError('')
+    }
+  }, [open])
+
+  const target = scope === 'selected' ? selectedCount : tabTotal
+  const targetLabel =
+    scope === 'selected'
+      ? `已选中的 ${selectedCount} 个账号`
+      : `${provider?.label ?? ''} 标签下的全部 ${tabTotal} 个账号`
+
+  const submit = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      const res = await api.bulkNotes(
+        scope === 'selected'
+          ? { ids: selectedIds, note }
+          : { provider: provider?.key ?? '', note },
+      )
+      toast(
+        note.trim()
+          ? `已为 ${res.updated} 个账号设置备注`
+          : `已清空 ${res.updated} 个账号的备注`,
+        'success',
+      )
+      onDone()
+      onClose()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '设置备注失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => !v && !busy && onClose()}>
+      <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
+        <DialogHeader>
+          <DialogTitle>批量备注</DialogTitle>
+          <DialogDescription>
+            将为{targetLabel}写入同一条备注，留空则清空备注。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-2 px-4 py-3">
+          <Label htmlFor="bulk-note" className="text-[11px] text-muted-foreground">
+            备注内容
+          </Label>
+          <Input
+            id="bulk-note"
+            autoFocus
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            disabled={busy}
+            maxLength={500}
+            placeholder="例如：2026-01 批次 / 客户A / 已充值"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !busy) void submit()
+            }}
+          />
+          <p className="text-[10px] text-muted-foreground/85">
+            会覆盖这些账号原有的备注；{note.length}/500
+          </p>
+          {error && (
+            <div className="rounded-md bg-destructive/8 px-2.5 py-1.5 text-[11.5px] text-destructive">
+              {error}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose} disabled={busy}>
+            取消
+          </Button>
+          <Button size="sm" onClick={() => void submit()} disabled={busy || target === 0}>
+            {busy && <Loader2 className="size-3.5 animate-spin" />}
+            {busy ? '写入中…' : `应用到 ${target} 个账号`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 function ImportDialog({
   open,
   provider,
@@ -1051,6 +1225,7 @@ function ImportDialog({
   const [result, setResult] = useState<ImportResult | null>(null)
   const [error, setError] = useState('')
   const [autoDetect, setAutoDetect] = useState(false)
+  const [note, setNote] = useState('')
   const fileRef = useRef<HTMLInputElement>(null)
 
   const isGmail = (provider?.key ?? 'gmail') === 'gmail'
@@ -1064,6 +1239,7 @@ function ImportDialog({
       setError('')
       setOverwrite(false)
       setAutoDetect(false)
+      setNote('')
     }
   }, [open])
 
@@ -1085,7 +1261,12 @@ function ImportDialog({
     setBusy(true)
     setError('')
     try {
-      const res = await api.importAccounts(content, overwrite, forcedProvider || undefined)
+      const res = await api.importAccounts(
+        content,
+        overwrite,
+        forcedProvider || undefined,
+        note.trim() || undefined,
+      )
       setResult(res)
       toast(
         `导入完成：新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}，失败 ${res.failed}`,
@@ -1161,6 +1342,21 @@ function ImportDialog({
             </div>
             <div className="flex-1" />
             <span className="text-[10.5px] text-muted-foreground">待导入 {lineCount} 行</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Label htmlFor="import-note" className="shrink-0 text-[11px] text-muted-foreground">
+              统一备注
+            </Label>
+            <Input
+              id="import-note"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              disabled={busy}
+              maxLength={500}
+              placeholder="可选，本次导入的账号都会写入这条备注"
+              className="h-7 min-w-[200px] flex-1 text-[11.5px]"
+            />
           </div>
 
           <Textarea

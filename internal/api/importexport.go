@@ -108,6 +108,9 @@ type importReq struct {
 	// Provider optionally forces the target provider. Empty means detect per
 	// line from the mailbox domain (falling back to Gmail).
 	Provider string `json:"provider"`
+	// Note is written to every imported account, so a batch can be labelled
+	// (e.g. "2026-01 采购批次"). It also works as a plain import label.
+	Note string `json:"note"`
 }
 
 type importRowResult struct {
@@ -167,7 +170,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		key, _ := resolveProvider(creds.Provider, creds.Email)
-		acc := store.Account{Email: creds.Email, Provider: string(key)}
+		acc := store.Account{Email: creds.Email, Provider: string(key), Note: strings.TrimSpace(req.Note)}
 		var err error
 		if acc.Password, err = s.box.Encrypt(creds.Password); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
