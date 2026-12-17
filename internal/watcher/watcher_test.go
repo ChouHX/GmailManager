@@ -290,3 +290,71 @@ func TestRunNowEmptyPool(t *testing.T) {
 		t.Fatalf("unexpected: %+v", res)
 	}
 }
+
+// TestProviderCategoryTarget polls one provider category, not the whole pool.
+func TestProviderCategoryTarget(t *testing.T) {
+	e := newEnv(t)
+	e.imapSrv.AddUser("other@gmx.de", "apppass")
+	e.imapSrv.AddUser("third@gmx.de", "apppass")
+
+	// Gmail account (app password).
+	gmailPass, _ := e.box.Encrypt("apppass")
+	if _, err := e.store.Create(context.Background(), store.Account{
+		Email: "user@gmail.com", AppPassword: gmailPass,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Two GMX accounts (account password).
+	gmxPass, _ := e.box.Encrypt("apppass")
+	for _, email := range []string{"other@gmx.de", "third@gmx.de"} {
+		if _, err := e.store.Create(context.Background(), store.Account{
+			Email: email, Provider: "gmx", Password: gmxPass,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task := store.Watch{Provider: "gmx", Enabled: true, Name: "GMX 分类", Subject: "inbox",
+		Folder: imapx.FolderInbox, Interval: 60, WebhookURL: e.hookURL}
+	id, err := e.store.CreateWatch(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.ID = id
+
+	res, err := e.watcher.RunNow(context.Background(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK {
+		t.Fatalf("expected ok: %+v", res)
+	}
+	if res.Accounts != 2 {
+		t.Fatalf("gmx category should poll 2 accounts (not the gmail one), got %d", res.Accounts)
+	}
+	// Both GMX mailboxes share the test server's INBOX with 2 matching messages.
+	if len(res.Hits) != 4 {
+		t.Fatalf("expected 4 hits from 2 gmx accounts, got %d", len(res.Hits))
+	}
+	if !res.Notified || e.hits.Load() != 1 {
+		t.Fatalf("expected 1 webhook call, got %d", e.hits.Load())
+	}
+
+	saved, _ := e.store.GetWatch(context.Background(), id)
+	if saved.Provider != "gmx" {
+		t.Fatalf("provider not persisted: %+v", saved)
+	}
+
+	// A category with no accounts reports a clear error.
+	empty := store.Watch{Provider: "webde", Enabled: true, Subject: "inbox", Interval: 60, WebhookURL: e.hookURL}
+	if _, err := e.store.CreateWatch(context.Background(), empty); err != nil {
+		t.Fatal(err)
+	}
+	res, err = e.watcher.RunNow(context.Background(), empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OK || !strings.Contains(res.Error, "WEB.DE") {
+		t.Fatalf("expected empty-category error, got %+v", res)
+	}
+}

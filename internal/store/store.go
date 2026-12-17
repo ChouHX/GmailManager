@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS watches (
 	enabled INTEGER NOT NULL DEFAULT 1,
 	subject TEXT NOT NULL DEFAULT '',
 	from_addr TEXT NOT NULL DEFAULT '',
+	provider TEXT NOT NULL DEFAULT '',
 	folder TEXT NOT NULL DEFAULT 'inbox',
 	interval_seconds INTEGER NOT NULL DEFAULT 300,
 	webhook_url TEXT NOT NULL DEFAULT '',
@@ -161,6 +162,7 @@ CREATE INDEX IF NOT EXISTS idx_watches_enabled ON watches(enabled);
 		{"accounts", "provider", "TEXT NOT NULL DEFAULT 'gmail'"},
 		{"accounts", "imap_host", "TEXT NOT NULL DEFAULT ''"},
 		{"accounts", "imap_port", "INTEGER NOT NULL DEFAULT 0"},
+		{"watches", "provider", "TEXT NOT NULL DEFAULT ''"},
 	}
 	providerAdded := false
 	for _, c := range additive {
@@ -342,10 +344,18 @@ func (s *Store) List(ctx context.Context, p ListParams) ([]Account, int, error) 
 	return out, total, rows.Err()
 }
 
-// AllAccounts returns every account, oldest id first. Used by watch tasks that
-// poll the whole pool.
-func (s *Store) AllAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT "+accountColumns+" FROM accounts ORDER BY id ASC")
+// AllAccounts returns every account of one provider (or all when provider is
+// empty), oldest id first. Used by watch tasks scoped to a whole pool or a
+// provider category.
+func (s *Store) AllAccounts(ctx context.Context, provider string) ([]Account, error) {
+	q := "SELECT " + accountColumns + " FROM accounts"
+	var args []any
+	if p := strings.ToLower(strings.TrimSpace(provider)); p != "" {
+		q += " WHERE provider = ?"
+		args = append(args, p)
+	}
+	q += " ORDER BY id ASC"
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

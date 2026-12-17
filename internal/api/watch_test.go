@@ -395,3 +395,79 @@ func TestWatchAllAccountsTarget(t *testing.T) {
 		t.Fatalf("expected accountId 0 in list, got %s", body)
 	}
 }
+
+func TestWatchProviderCategoryTarget(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	hook := "https://discord.com/api/webhooks/1/abc"
+	// A category target needs no account.
+	code, body := e.do(t, "POST", "/api/watches", map[string]any{
+		"accountId": 0, "provider": "gmx", "name": "GMX 监控", "subject": "invoice",
+		"intervalSeconds": 60, "webhookUrl": hook,
+	})
+	if code != 201 {
+		t.Fatalf("create provider watch: %d %s", code, body)
+	}
+	// Unknown category is rejected.
+	code, body = e.do(t, "POST", "/api/watches", map[string]any{
+		"accountId": 0, "provider": "yahoo", "subject": "x",
+		"intervalSeconds": 60, "webhookUrl": hook,
+	})
+	if code != 400 {
+		t.Fatalf("unknown provider should be 400, got %d %s", code, body)
+	}
+	// Whole pool: neither account nor provider.
+	code, body = e.do(t, "POST", "/api/watches", map[string]any{
+		"accountId": 0, "subject": "x", "intervalSeconds": 60, "webhookUrl": hook,
+	})
+	if code != 201 {
+		t.Fatalf("create pool watch: %d %s", code, body)
+	}
+
+	code, body = e.do(t, "GET", "/api/watches", nil)
+	if code != 200 {
+		t.Fatalf("list: %d %s", code, body)
+	}
+	var list struct {
+		Items []struct {
+			ID        int64  `json:"id"`
+			Provider  string `json:"provider"`
+			AccountID int64  `json:"accountId"`
+			Email     string `json:"email"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 2 {
+		t.Fatalf("expected 2 watches: %s", body)
+	}
+	// Items are newest first: [1] is the GMX category task.
+	if list.Items[1].Provider != "gmx" || list.Items[1].AccountID != 0 {
+		t.Fatalf("provider task not persisted: %s", body)
+	}
+
+	// Updating a provider task to a single account clears the category.
+	if code, body := e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "user@gmail.com", "password": "pw", "appPassword": "apppass",
+	}); code != 201 {
+		t.Fatalf("create account: %d %s", code, body)
+	}
+	code, body = e.do(t, "PUT", "/api/watches/1", map[string]any{
+		"accountId": 1, "provider": "gmx", "name": "GMX 监控", "subject": "invoice",
+		"intervalSeconds": 60, "webhookUrl": hook,
+	})
+	if code != 200 {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	code, body = e.do(t, "GET", "/api/watches", nil)
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range list.Items {
+		if it.ID == 1 && (it.AccountID != 1 || it.Provider != "") {
+			t.Fatalf("single account should win over category: %s", body)
+		}
+	}
+}

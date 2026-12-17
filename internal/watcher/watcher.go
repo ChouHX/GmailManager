@@ -14,6 +14,7 @@ import (
 	"gmailmanager/internal/mailauth"
 	"gmailmanager/internal/matcher"
 	"gmailmanager/internal/notify"
+	"gmailmanager/internal/provider"
 	"gmailmanager/internal/secret"
 	"gmailmanager/internal/store"
 )
@@ -199,6 +200,9 @@ func (w *Watcher) RunNow(ctx context.Context, task store.Watch) (RunResult, erro
 		return finish("error", err.Error())
 	}
 	if len(accounts) == 0 {
+		if task.Provider != "" {
+			return finish("error", providerLabel(task.Provider)+" 分类下没有可轮询的账号")
+		}
 		return finish("error", "号池为空，没有可轮询的账号")
 	}
 	res.Accounts = len(accounts)
@@ -296,10 +300,11 @@ func (w *Watcher) RunNow(ctx context.Context, task store.Watch) (RunResult, erro
 	return finish("ok", "")
 }
 
-// taskAccounts resolves the mailboxes a task polls.
+// taskAccounts resolves the mailboxes a task polls: one explicit account, a
+// provider category (AccountID 0 + Provider), or the whole pool (both empty).
 func (w *Watcher) taskAccounts(ctx context.Context, task store.Watch) ([]store.Account, error) {
 	if task.AccountID == store.AllAccountsID {
-		return w.store.AllAccounts(ctx)
+		return w.store.AllAccounts(ctx, task.Provider)
 	}
 	acc, err := w.store.Get(ctx, task.AccountID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -314,12 +319,23 @@ func (w *Watcher) taskAccounts(ctx context.Context, task store.Watch) ([]store.A
 // accountLabel names a task in notifications when it has no explicit name.
 func accountLabel(task store.Watch, accounts []store.Account) string {
 	if task.AccountID == store.AllAccountsID {
+		if task.Provider != "" {
+			return fmt.Sprintf("%s 分类（%d 个）", providerLabel(task.Provider), len(accounts))
+		}
 		return fmt.Sprintf("全部账号（%d 个）", len(accounts))
 	}
 	if len(accounts) == 1 {
 		return accounts[0].Email
 	}
 	return "邮件命中"
+}
+
+// providerLabel renders a provider key for user-facing text.
+func providerLabel(key string) string {
+	if def, ok := provider.Lookup(provider.Key(key)); ok {
+		return def.Label
+	}
+	return key
 }
 
 // TestWebhook sends a sample notification so users can verify a webhook URL.

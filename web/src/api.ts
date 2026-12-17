@@ -242,6 +242,8 @@ export const api = {
 export interface Watch {
   id: number
   accountId: number
+  /** Provider category key (gmail / gmx / mailcom / webde); empty = whole pool. */
+  provider: string
   email: string
   name: string
   enabled: boolean
@@ -270,6 +272,7 @@ export interface WatchStatus {
 
 export interface WatchInput {
   accountId: number
+  provider: string
   name: string
   enabled: boolean
   subject: string

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Loader2, Save, Send, Webhook } from 'lucide-react'
-import { api, ApiError, type Account, type Watch } from '../api'
+import { api, ApiError, type Account, type Provider, type Watch } from '../api'
 import { useToast } from '../components/ToastProvider'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -18,6 +18,7 @@ import {
   Select,
   SelectContent,
   SelectItem,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
@@ -39,7 +40,8 @@ const INTERVAL_PRESETS = [
 ]
 
 interface FormState {
-  accountId: string
+  /** "all", "cat:<provider>" or "acc:<id>". */
+  target: string
   name: string
   subject: string
   from: string
@@ -49,8 +51,10 @@ interface FormState {
   enabled: boolean
 }
 
-/** accountId "0" targets the whole pool. */
-const ALL_ACCOUNTS = '0'
+/** Target encodings: whole pool, one provider category, or one account. */
+const TARGET_ALL = 'all'
+const CAT_PREFIX = 'cat:'
+const ACC_PREFIX = 'acc:'
 
 const PROVIDER_LABELS: Record<string, string> = {
   gmail: 'Gmail',
@@ -60,7 +64,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 }
 
 const EMPTY: FormState = {
-  accountId: ALL_ACCOUNTS,
+  target: TARGET_ALL,
   name: '',
   subject: '',
   from: '',
@@ -81,6 +85,7 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
   const { toast } = useToast()
   const [form, setForm] = useState<FormState>(EMPTY)
   const [accounts, setAccounts] = useState<Account[]>([])
+  const [providers, setProviders] = useState<Provider[]>([])
   const [busy, setBusy] = useState(false)
   const [testing, setTesting] = useState(false)
   const [error, setError] = useState('')
@@ -96,9 +101,18 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
       .listAccounts(1, 200, '')
       .then((res) => setAccounts(res.items ?? []))
       .catch(() => setAccounts([]))
+    api
+      .providers()
+      .then((res) => setProviders(res.items ?? []))
+      .catch(() => setProviders([]))
     if (watch) {
       setForm({
-        accountId: String(watch.accountId),
+        target:
+          watch.accountId > 0
+            ? ACC_PREFIX + watch.accountId
+            : watch.provider
+              ? CAT_PREFIX + watch.provider
+              : TARGET_ALL,
         name: watch.name,
         subject: watch.subject,
         from: watch.from,
@@ -121,9 +135,12 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
   const set = (key: keyof FormState) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setForm((prev) => ({ ...prev, [key]: e.target.value }))
 
-  const payload = useMemo(
-    () => ({
-      accountId: Number(form.accountId) || 0,
+  const payload = useMemo(() => {
+    const isAcc = form.target.startsWith(ACC_PREFIX)
+    const isCat = form.target.startsWith(CAT_PREFIX)
+    return {
+      accountId: isAcc ? Number(form.target.slice(ACC_PREFIX.length)) || 0 : 0,
+      provider: isCat ? form.target.slice(CAT_PREFIX.length) : '',
       name: form.name.trim(),
       subject: form.subject.trim(),
       from: form.from.trim(),
@@ -131,9 +148,8 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
       intervalSeconds: Number(form.intervalSeconds) || 0,
       webhookUrl: form.webhookUrl.trim(),
       enabled: form.enabled,
-    }),
-    [form],
-  )
+    }
+  }, [form])
 
   const submit = async () => {
     setBusy(true)
@@ -186,19 +202,30 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
           <div className="space-y-1">
             <Label className="text-[11px] text-muted-foreground">轮询范围</Label>
             <Select
-              value={form.accountId}
-              onValueChange={(v) => setForm((prev) => ({ ...prev, accountId: v }))}
+              value={form.target}
+              onValueChange={(v) => setForm((prev) => ({ ...prev, target: v }))}
               disabled={busy}
             >
               <SelectTrigger className="w-full">
                 <SelectValue placeholder="选择轮询范围" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ALL_ACCOUNTS} className="text-[12px]">
-                  全部账号（号池 {accounts.length} 个）
+                <SelectItem value={TARGET_ALL} className="text-[12px]">
+                  号池全部账号（{accounts.length} 个）
                 </SelectItem>
+                <SelectSeparator />
+                {providers.map((p) => (
+                  <SelectItem key={p.key} value={CAT_PREFIX + p.key} className="text-[12px]">
+                    {p.label} 分类（{p.count} 个）
+                  </SelectItem>
+                ))}
+                <SelectSeparator />
                 {accounts.map((a) => (
-                  <SelectItem key={a.id} value={String(a.id)} className="text-[12px]">
+                  <SelectItem
+                    key={a.id}
+                    value={ACC_PREFIX + a.id}
+                    className="text-[12px]"
+                  >
                     {a.email}
                     <span className="ml-1 text-[9.5px] text-muted-foreground">
                       {PROVIDER_LABELS[a.provider] ?? a.provider}
@@ -208,7 +235,7 @@ export function WatchDialog({ open, watch, onClose, onSaved }: WatchDialogProps)
               </SelectContent>
             </Select>
             <p className="text-[10px] text-muted-foreground/85">
-              默认轮询号池中全部账号；也可只监控某一个邮箱。
+              默认轮询整个号池；也可只监控某个账号分类（如全部 Gmail 账号）或单个邮箱。
             </p>
           </div>
 

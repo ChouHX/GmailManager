@@ -7,6 +7,7 @@ import (
 
 	"gmailmanager/internal/imapx"
 	"gmailmanager/internal/notify"
+	"gmailmanager/internal/provider"
 	"gmailmanager/internal/store"
 )
 
@@ -18,6 +19,7 @@ const (
 
 type watchReq struct {
 	AccountID       int64  `json:"accountId"`
+	Provider        string `json:"provider"`
 	Name            string `json:"name"`
 	Enabled         *bool  `json:"enabled"`
 	Subject         string `json:"subject"`
@@ -29,6 +31,13 @@ type watchReq struct {
 
 func (r watchReq) apply(w store.Watch) store.Watch {
 	w.AccountID = r.AccountID
+	// A single account wins over the category; the category only applies to
+	// tasks that poll "not one account".
+	if r.AccountID > 0 {
+		w.Provider = ""
+	} else {
+		w.Provider = strings.ToLower(strings.TrimSpace(r.Provider))
+	}
 	w.Name = strings.TrimSpace(r.Name)
 	w.Subject = strings.TrimSpace(r.Subject)
 	w.From = strings.TrimSpace(r.From)
@@ -56,6 +65,10 @@ func validFolder(f string) bool {
 func (r watchReq) validate() string {
 	if r.AccountID < 0 {
 		return "请选择要轮询的账号"
+	}
+	if r.AccountID == 0 && strings.TrimSpace(r.Provider) != "" &&
+		!provider.Valid(provider.Key(strings.ToLower(strings.TrimSpace(r.Provider)))) {
+		return "账号分类无效"
 	}
 	if strings.TrimSpace(r.Subject) == "" && strings.TrimSpace(r.From) == "" {
 		return "请至少填写邮件标题或发件人条件"

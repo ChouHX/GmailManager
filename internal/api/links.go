@@ -101,7 +101,7 @@ func (s *Server) handleBulkLinks(w http.ResponseWriter, r *http.Request) {
 	)
 	if len(req.IDs) == 0 {
 		// No selection means the whole pool.
-		accounts, err = s.store.AllAccounts(r.Context())
+		accounts, err = s.store.AllAccounts(r.Context(), "")
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

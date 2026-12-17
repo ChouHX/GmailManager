@@ -10,15 +10,20 @@ import (
 // ErrWatchNotFound is returned when a watch task does not exist.
 var ErrWatchNotFound = errors.New("watch not found")
 
-// AllAccountsID as AccountID means the task polls the whole pool.
+// AllAccountsID as AccountID means the task is not bound to one account: it
+// polls a provider category (Provider) or the whole pool (both empty).
 const AllAccountsID int64 = 0
 
 // Watch is a scheduled IMAP poll. A task matches when the subject and/or
-// sender patterns hit; every hit pushes a Discord webhook. AccountID 0 means
-// "every account in the pool".
+// sender patterns hit; every hit pushes a Discord webhook.
+//
+// Targeting: AccountID > 0 polls that single account; otherwise Provider
+// selects a provider category (gmail / gmx / mailcom / webde); empty Provider
+// polls the whole pool.
 type Watch struct {
 	ID         int64  `json:"id"`
 	AccountID  int64  `json:"accountId"`
+	Provider   string `json:"provider"`
 	Email      string `json:"email"`
 	Name       string `json:"name"`
 	Enabled    bool   `json:"enabled"`
@@ -41,14 +46,14 @@ type Watch struct {
 	UpdatedAt int64 `json:"updatedAt"`
 }
 
-const watchColumns = `w.id, w.account_id, CASE WHEN w.account_id = 0 THEN '' ELSE COALESCE(a.email, '') END, w.name, w.enabled, w.subject, w.from_addr,
+const watchColumns = `w.id, w.account_id, w.provider, CASE WHEN w.account_id = 0 THEN '' ELSE COALESCE(a.email, '') END, w.name, w.enabled, w.subject, w.from_addr,
 	w.folder, w.interval_seconds, w.webhook_url, w.last_run_at, w.last_status, w.last_error,
 	w.last_hit_at, w.last_hit_count, w.total_hits, w.last_notified_at, w.last_duration_ms,
 	w.created_at, w.updated_at`
 
 func scanWatch(row scanner) (Watch, error) {
 	var w Watch
-	err := row.Scan(&w.ID, &w.AccountID, &w.Email, &w.Name, &w.Enabled, &w.Subject, &w.From,
+	err := row.Scan(&w.ID, &w.AccountID, &w.Provider, &w.Email, &w.Name, &w.Enabled, &w.Subject, &w.From,
 		&w.Folder, &w.Interval, &w.WebhookURL, &w.LastRunAt, &w.LastStatus, &w.LastError,
 		&w.LastHitAt, &w.LastHitCount, &w.TotalHits, &w.LastNotified, &w.LastRunDuration,
 		&w.CreatedAt, &w.UpdatedAt)
@@ -59,9 +64,9 @@ func scanWatch(row scanner) (Watch, error) {
 func (s *Store) CreateWatch(ctx context.Context, w Watch) (int64, error) {
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO watches (account_id, name, enabled, subject, from_addr, folder, interval_seconds, webhook_url, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.AccountID, w.Name, w.Enabled, w.Subject, w.From, w.Folder, w.Interval, w.WebhookURL, now, now)
+		`INSERT INTO watches (account_id, provider, name, enabled, subject, from_addr, folder, interval_seconds, webhook_url, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.AccountID, w.Provider, w.Name, w.Enabled, w.Subject, w.From, w.Folder, w.Interval, w.WebhookURL, now, now)
 	if err != nil {
 		return 0, err
 	}
@@ -71,10 +76,10 @@ func (s *Store) CreateWatch(ctx context.Context, w Watch) (int64, error) {
 // UpdateWatch writes the editable fields of a task.
 func (s *Store) UpdateWatch(ctx context.Context, w Watch) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE watches SET account_id = ?, name = ?, enabled = ?, subject = ?, from_addr = ?,
+		`UPDATE watches SET account_id = ?, provider = ?, name = ?, enabled = ?, subject = ?, from_addr = ?,
 			folder = ?, interval_seconds = ?, webhook_url = ?, updated_at = ?
 		 WHERE id = ?`,
-		w.AccountID, w.Name, w.Enabled, w.Subject, w.From, w.Folder, w.Interval, w.WebhookURL,
+		w.AccountID, w.Provider, w.Name, w.Enabled, w.Subject, w.From, w.Folder, w.Interval, w.WebhookURL,
 		time.Now().Unix(), w.ID)
 	if err != nil {
 		return err

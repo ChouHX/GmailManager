@@ -214,7 +214,7 @@ export function WatchesPage() {
                     <TableCell className="max-w-[240px]">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[12px] font-medium">
-                          {w.name || (w.accountId === 0 ? '全部账号' : w.email) || '未命名任务'}
+                          {w.name || targetLabel(w) || '未命名任务'}
                         </span>
                         {w.lastStatus === 'error' && (
                           <Badge variant="destructive">错误</Badge>
@@ -224,7 +224,7 @@ export function WatchesPage() {
                         )}
                       </div>
                       <p className="truncate text-[10.5px] text-muted-foreground">
-                        {w.accountId === 0 ? '全部账号（号池）' : w.email || `账号 #${w.accountId}`}
+                        {targetLabel(w)}
                         {w.folder ? ` · ${folderLabel(w.folder)}` : ''}
                       </p>
                       {w.lastError ? (
@@ -342,7 +342,7 @@ export function WatchesPage() {
           <DialogHeader>
             <DialogTitle>删除轮询任务</DialogTitle>
             <DialogDescription>
-              确认删除「{confirm?.name || (confirm?.accountId === 0 ? '全部账号' : confirm?.email)}」？
+              确认删除「{confirm?.name || (confirm && targetLabel(confirm)) || '该任务'}」？
               删除后不再轮询该任务。
             </DialogDescription>
           </DialogHeader>
@@ -358,6 +358,20 @@ export function WatchesPage() {
       </Dialog>
     </div>
   )
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  gmail: 'Gmail',
+  gmx: 'GMX',
+  mailcom: 'Mail.com',
+  webde: 'WEB.DE',
+}
+
+/** Which accounts a task covers: one mailbox, a provider category or all. */
+function targetLabel(w: Watch): string {
+  if (w.accountId > 0) return w.email || `账号 #${w.accountId}`
+  if (w.provider) return `${PROVIDER_LABELS[w.provider] ?? w.provider} 分类`
+  return '全部账号'
 }
 
 function ConditionLine({ label, value }: { label: string; value: string }) {
