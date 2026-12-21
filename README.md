@@ -59,7 +59,18 @@
 - 批量取件时底部 KokonutUI **StatusIsland** 实时显示每个账号的结果，悬停/点击可展开完整列表
 - 失败原因直接显示在表格里，悬停可看完整错误
 
-### 3. 定时轮询 + Discord 通知
+### 3. 批量改密（GMX / mail.com）
+- 账号管理页在 **GMX** / **Mail.com** 标签下提供「批量改密」按钮：勾选账号只改所选，未勾选改当前标签全部账号
+- 走服务商网页账号中心（1&1 Mail & Media CISS）：登录 → 改密页 → 提交 → 用新密码在全新会话里回验
+  - 新密码 = 原密码 + 后缀（默认 `!Aa9`，不足 8 位补 `9`）
+  - 可设并发数（1-8）、请求间隔（默认 5 秒）、单请求超时（默认 40 秒）、失败重试次数（默认 2）
+  - 可选代理列表（每行一个，按账号顺序轮询）：`host:port`、`user:pass@host:port`、`host:port:user:pass`、`socks5://…`；留空直连
+- 后台任务 + 进度轮询：弹窗实时显示 每个账号 排队中 / 改密中 / 成功 / 待确认 / 失败 与原因，可中途取消
+- 改密成功（含「改密成功但回验失败」的待确认）后，数据库中的账号密码自动更新为新密码，后续取件无需手工改
+- 原密码错误等确定性失败不重试；风控 / 超时等瞬时失败按重试次数退避重试
+- 接口：`POST /api/password-change`（启动，返回 jobId）、`GET /api/password-change/{id}`（进度）、`POST /api/password-change/{id}/cancel`（取消）
+
+### 4. 定时轮询 + Discord 通知
 - 顶部导航 **定时轮询**：创建后台轮询任务，**轮询范围默认是号池全部账号**，也可按**账号分类**（Gmail / Outlook / GMX / Mail.com / WEB.DE）或指定单个邮箱；按设定的间隔（最小 30 秒，最大 24 小时）自动检查范围内每个账号最近 **5 封**邮件
 - 单账号优先于分类：指定邮箱时忽略分类；分类下没有账号、号池为空时任务会明确报错而不是静默成功
 - 批量模式（全部账号 / 分类）下逐个账号轮询，缺少凭据或登录失败的账号会跳过并在结果中列出，命中邮件统一合并成一条 Discord 通知
@@ -196,6 +207,7 @@ internal/config             环境变量配置
 internal/store              SQLite 数据访问、导入导出格式
 internal/secret             AES-256-GCM 加密
 internal/totp               TOTP 计算
+internal/gmxpass            GMX / mail.com 网页账号中心改密客户端与批量流程
 internal/imapx              IMAP / Microsoft Graph 取件与 MIME 解析
 internal/mailauth           各服务商凭据解析（应用密码 / 账号密码 / OAuth 刷新令牌 / Graph 令牌）
 internal/matcher            标题 / 发件人匹配（包含、通配、正则）

@@ -471,6 +471,21 @@ func (s *Store) SetGraphRefreshToken(ctx context.Context, email, encryptedToken 
 	return err
 }
 
+// SetPassword replaces the stored account password (already encrypted) and
+// returns ErrNotFound when the account does not exist.
+func (s *Store) SetPassword(ctx context.Context, id int64, encrypted string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE accounts SET password_enc = ?, updated_at = ? WHERE id = ?`,
+		encrypted, time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // SetNotes writes the same note to many accounts. An empty note clears it.
 // It returns the number of rows that actually changed.
 func (s *Store) SetNotes(ctx context.Context, ids []int64, note string) (int64, error) {

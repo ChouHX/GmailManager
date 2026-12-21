@@ -41,6 +41,10 @@ type Server struct {
 	fetchSem chan struct{}
 	build    BuildInfo
 	watcher  *watcher.Watcher
+
+	// Batch password change jobs (GMX / mail.com), guarded by pwMu.
+	pwMu   sync.Mutex
+	pwJobs map[string]*pwJob
 }
 
 // New builds the API server. assets serves the built frontend.
@@ -131,6 +135,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/fetch/batch", s.auth(s.handleBatchFetch))
 	mux.HandleFunc("GET /api/fetch/{id}", s.auth(s.handleAccountFetch))
 	mux.HandleFunc("GET /api/fetch/{id}/message", s.auth(s.handleMessage))
+
+	// Batch password change (GMX / mail.com). Kept outside /api/accounts/ to
+	// avoid clashing with /api/accounts/{id}/... routes.
+	mux.HandleFunc("POST /api/password-change", s.auth(s.handlePasswordChangeStart))
+	mux.HandleFunc("GET /api/password-change/{id}", s.auth(s.handlePasswordChangeStatus))
+	mux.HandleFunc("POST /api/password-change/{id}/cancel", s.auth(s.handlePasswordChangeCancel))
 
 	// Watch tasks (scheduled polling + Discord webhook)
 	mux.HandleFunc("GET /api/watches", s.auth(s.handleListWatches))

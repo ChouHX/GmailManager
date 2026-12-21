@@ -57,6 +57,43 @@ export interface Stats {
   fetchedToday: number
 }
 
+export interface PasswordChangeInput {
+  /** Selected account ids. Empty means every account of `provider`. */
+  ids?: number[]
+  provider?: string
+  /** New password = old password + suffix. */
+  suffix: string
+  threads: number
+  delaySeconds: number
+  timeoutSeconds: number
+  retries: number
+  /** One proxy per line is parsed on the client; empty = direct. */
+  proxies: string[]
+}
+
+export type PasswordChangeItemStatus = 'queued' | 'running' | 'ok' | 'pending' | 'failed'
+
+export interface PasswordChangeItem {
+  accountId: number
+  email: string
+  status: PasswordChangeItemStatus
+  message: string
+  detail?: string
+}
+
+export interface PasswordChangeJob {
+  id: string
+  state: 'running' | 'done' | 'canceled'
+  total: number
+  done: number
+  ok: number
+  pending: number
+  failed: number
+  items: PasswordChangeItem[]
+  startedAt: number
+  finishedAt: number
+}
+
 export interface AccountInput {
   email: string
   provider?: string
@@ -204,6 +241,12 @@ export const api = {
    */
   bulkNotes: (input: { ids?: number[]; provider?: string; note: string }) =>
     request<{ updated: number }>('/api/accounts/notes', json(input)),
+  /** Starts a GMX / mail.com batch password change job. */
+  startPasswordChange: (input: PasswordChangeInput) =>
+    request<{ id: string; total: number }>('/api/password-change', json(input)),
+  passwordChangeJob: (id: string) => request<PasswordChangeJob>(`/api/password-change/${id}`),
+  cancelPasswordChange: (id: string) =>
+    request<{ ok: boolean }>(`/api/password-change/${id}/cancel`, { method: 'POST' }),
   providers: () => request<{ items: Provider[] }>('/api/providers'),
   exportUrl: (ids?: number[]) =>
     ids && ids.length ? `/api/accounts/export?ids=${ids.join(',')}` : '/api/accounts/export',
