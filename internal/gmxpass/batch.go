@@ -1,6 +1,9 @@
 package gmxpass
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -15,6 +18,29 @@ type Options struct {
 	Timeout time.Duration
 	// Retries is the number of extra attempts after a transient failure.
 	Retries int
+}
+
+// sidRe matches the sticky-session marker of rotating residential proxies,
+// e.g. socks5://-region-HK-sid-MWqZCv4V-t-5:@hk-premium.1024proxy.io:3000.
+// Replacing the value after `sid-` yields a fresh exit IP on the same proxy.
+var sidRe = regexp.MustCompile(`(sid-)[A-Za-z0-9]+`)
+
+// randomSID returns a short random session id.
+func randomSID() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		return "0"
+	}
+	return hex.EncodeToString(b)
+}
+
+// RotateSID returns the proxy with a fresh session id when it carries one.
+// Proxies without `sid-` are returned unchanged, so a static proxy still works.
+func RotateSID(proxy string) string {
+	if !sidRe.MatchString(proxy) {
+		return proxy
+	}
+	return sidRe.ReplaceAllString(proxy, "${1}"+randomSID())
 }
 
 // Result is the outcome of one account.
@@ -84,7 +110,9 @@ func ChangeAccount(email, oldPassword string, proxies []string, proxyIdx int, op
 	for attempt := 0; attempt < attempts; attempt++ {
 		proxy := ""
 		if len(proxies) > 0 {
-			proxy = proxies[(proxyIdx+attempt)%len(proxies)]
+			// Rotating residential proxies: a new sid gives a new exit IP, so
+			// every attempt (and every account) uses a different session.
+			proxy = RotateSID(proxies[(proxyIdx+attempt)%len(proxies)])
 		}
 
 		c := NewClient(email, proxy, opts.Delay, opts.Timeout)

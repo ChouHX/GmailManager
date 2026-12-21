@@ -219,3 +219,42 @@ func TestEntryFor(t *testing.T) {
 		t.Fatalf("gmx endpoints: %s %s", e, l)
 	}
 }
+
+func TestRotateSID(t *testing.T) {
+	const tpl = "socks5://-region-HK-sid-MWqZCv4V-t-5:@hk-premium.1024proxy.io:3000"
+	a := RotateSID(tpl)
+	b := RotateSID(tpl)
+	if a == tpl {
+		t.Fatalf("sid not rotated: %q", a)
+	}
+	if a == b {
+		t.Fatalf("two calls returned the same sid: %q", a)
+	}
+	// Everything except the sid must be preserved.
+	for _, part := range []string{"socks5://-region-HK-sid-", "-t-5:@hk-premium.1024proxy.io:3000"} {
+		if !strings.Contains(a, part) {
+			t.Errorf("rotated proxy lost %q: %q", part, a)
+		}
+	}
+	if strings.Contains(a, "MWqZCv4V") {
+		t.Errorf("old sid still present: %q", a)
+	}
+	// Proxies without sid are untouched.
+	if got := RotateSID("socks5://user:pass@1.2.3.4:1080"); got != "socks5://user:pass@1.2.3.4:1080" {
+		t.Errorf("plain proxy changed: %q", got)
+	}
+}
+
+func TestChangeAccountRotatesSIDPerAttempt(t *testing.T) {
+	fake, srv := newFakeCISS(t, "sid@gmx.net")
+	pointAtFake(t, srv)
+	// Wrong old password: the flow ends after one attempt, but the proxy is
+	// still rotated before use (no panic, result reported).
+	res := ChangeAccount("sid@gmx.net", "wrong-one",
+		[]string{"socks5://-region-HK-sid-OLD12345-t-5:@p.example:3000"}, 0,
+		Options{Suffix: "!Aa9", Timeout: 5 * time.Second})
+	if res.OK || res.PasswordChanged {
+		t.Fatalf("unexpected success: %+v", res)
+	}
+	_ = fake
+}

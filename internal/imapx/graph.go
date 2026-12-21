@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -112,9 +113,9 @@ func scopeRetryable(err error) bool {
 // token and its lifetime.
 func (f *Fetcher) exchangeRefreshToken(ctx context.Context, clientID, refreshToken, scope string) (string, string, time.Duration, error) {
 	form := url.Values{}
-	form.Set("client_id", strings.TrimSpace(clientID))
+	form.Set("client_id", collapseSpaces(clientID))
 	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", strings.TrimSpace(refreshToken))
+	form.Set("refresh_token", collapseSpaces(refreshToken))
 	form.Set("scope", scope)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.graphTokenURL(), strings.NewReader(form.Encode()))
@@ -178,6 +179,33 @@ func (e *oauthError) Error() string {
 	return fmt.Sprintf("OAuth 令牌刷新失败 (%s)", e.Code)
 }
 
+// collapseSpaces removes every whitespace character from a credential. Copied
+// refresh tokens occasionally contain line-wrap spaces that the token endpoint
+// rejects with invalid_grant.
+func collapseSpaces(s string) string { return strings.Join(strings.Fields(s), "") }
+
+// tokenKey identifies an account for token caching. It deliberately ignores
+// the refresh token: Microsoft rotates it on every exchange, so keying by it
+// would miss the cache each time and trigger a refresh per request.
+func tokenKey(cred Credentials) string {
+	return "imap|" + collapseSpaces(cred.OAuthClientID) + "|" + strings.ToLower(strings.TrimSpace(cred.Email))
+}
+
+// accountLock returns the mutex for one account's token refresh.
+func (f *Fetcher) accountLock(key string) *sync.Mutex {
+	f.tokenMu.Lock()
+	defer f.tokenMu.Unlock()
+	if f.locks == nil {
+		f.locks = map[string]*sync.Mutex{}
+	}
+	l, ok := f.locks[key]
+	if !ok {
+		l = &sync.Mutex{}
+		f.locks[key] = l
+	}
+	return l
+}
+
 // imapAccessToken returns an access token for IMAP XOAUTH2, refreshing and
 // caching it as needed. The scope list is tried in order: personal accounts
 // accept outlook.office.com, work/school tenants only outlook.office365.com.
@@ -185,7 +213,9 @@ func (f *Fetcher) imapAccessToken(ctx context.Context, cred Credentials, force b
 	if !cred.HasOAuth() {
 		return "", errors.New("该账号未配置 Client ID + Refresh Token")
 	}
-	key := "imap|" + strings.TrimSpace(cred.OAuthClientID) + "|" + strings.TrimSpace(cred.OAuthRefreshToken)
+	key := tokenKey(cred)
+
+	// Fast path: a valid cached access token for this account.
 	f.tokenMu.Lock()
 	if !force && f.tokens != nil {
 		if e, ok := f.tokens[key]; ok && time.Now().Before(e.expiry) {
@@ -195,9 +225,33 @@ func (f *Fetcher) imapAccessToken(ctx context.Context, cred Credentials, force b
 	}
 	f.tokenMu.Unlock()
 
+	// Serialize refreshes per account: exchanging the same refresh token twice
+	// in parallel makes Microsoft invalidate the loser.
+	lock := f.accountLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Another goroutine may have refreshed while we waited for the lock.
+	f.tokenMu.Lock()
+	if f.tokens != nil {
+		if e, ok := f.tokens[key]; ok && time.Now().Before(e.expiry) && !force {
+			f.tokenMu.Unlock()
+			return e.token, nil
+		}
+	}
+	// Prefer the newest refresh token we know about (a previous rotation may
+	// be newer than the credential snapshot the caller holds).
+	refreshToken := collapseSpaces(cred.OAuthRefreshToken)
+	if f.refresh != nil {
+		if newer := f.refresh[key]; newer != "" {
+			refreshToken = newer
+		}
+	}
+	f.tokenMu.Unlock()
+
 	var lastErr error
 	for _, scope := range imapScopes {
-		token, nextRefresh, ttl, err := f.exchangeRefreshToken(ctx, cred.OAuthClientID, cred.OAuthRefreshToken, scope)
+		token, nextRefresh, ttl, err := f.exchangeRefreshToken(ctx, cred.OAuthClientID, refreshToken, scope)
 		if err != nil {
 			lastErr = err
 			// Scope not valid for this app/account: try the next one.
@@ -206,18 +260,22 @@ func (f *Fetcher) imapAccessToken(ctx context.Context, cred Credentials, force b
 			}
 			return "", err
 		}
-		// Microsoft may rotate the refresh token; persist it before caching.
-		if nextRefresh != cred.OAuthRefreshToken && f.cfg.OAuthOnRefresh != nil {
-			f.cfg.OAuthOnRefresh(cred.Email, nextRefresh)
-			key = "imap|" + strings.TrimSpace(cred.OAuthClientID) + "|" + strings.TrimSpace(nextRefresh)
-		}
+		// Microsoft rotates the refresh token on every exchange; remember it
+		// and persist it so the next refresh keeps working.
 		f.tokenMu.Lock()
+		if f.refresh == nil {
+			f.refresh = map[string]string{}
+		}
+		f.refresh[key] = nextRefresh
 		if f.tokens == nil {
 			f.tokens = map[string]tokenCacheEntry{}
 		}
 		// Refresh slightly early so an in-flight request never uses a dead token.
 		f.tokens[key] = tokenCacheEntry{token: token, expiry: time.Now().Add(ttl - time.Minute)}
 		f.tokenMu.Unlock()
+		if nextRefresh != refreshToken && f.cfg.OAuthOnRefresh != nil {
+			f.cfg.OAuthOnRefresh(cred.Email, nextRefresh)
+		}
 		return token, nil
 	}
 	if lastErr == nil {

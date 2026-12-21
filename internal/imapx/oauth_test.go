@@ -272,3 +272,152 @@ func TestTransientConnErrRetries(t *testing.T) {
 		t.Fatal("bad credentials must not be retried")
 	}
 }
+
+// TestXOAuth2CacheSurvivesRefreshRotation is the regression test for
+// "AADSTS70000 invalid_grant" after the first fetch: Microsoft rotates the
+// refresh token on every exchange, and the cache key must not depend on it.
+func TestXOAuth2CacheSurvivesRefreshRotation(t *testing.T) {
+	imapSrv, err := imaptest.StartXOAuth2("user@outlook.com", "unused", imaptest.GenericBoxes(),
+		&imaptest.XOAuth2{Username: "user@outlook.com", Token: "imap-access-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = imapSrv.Close() })
+
+	var calls atomic.Int32
+	var gotTokens []string
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		n := calls.Add(1)
+		gotTokens = append(gotTokens, r.Form.Get("refresh_token"))
+		// Every exchange rotates the refresh token; re-using an old one is an
+		// error, exactly like Microsoft's AADSTS70000.
+		if n > 1 && r.Form.Get("refresh_token") == "refresh-1" {
+			http.Error(w, `{"error":"invalid_grant","error_description":"AADSTS70000"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "imap-access-token", "refresh_token": "refresh-rotated",
+			"expires_in": 3600,
+		})
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	var saved string
+	f := New(Config{
+		Host: imapSrv.Host, Port: imapSrv.Port, Timeout: 10 * time.Second, Plaintext: true,
+		GraphTokenURL:  tokenSrv.URL,
+		OAuthOnRefresh: func(email, token string) { saved = token },
+	})
+
+	cred := oauthCreds()
+	if _, err := f.Latest(context.Background(), cred, 5, FolderInbox); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	if saved != "refresh-rotated" {
+		t.Fatalf("rotated refresh token not persisted: %q", saved)
+	}
+
+	// Second fetch: the caller still holds the OLD refresh token in its
+	// credential snapshot (as a request handler would after reading the DB
+	// before the rotation was saved). The cache must answer without touching
+	// the token endpoint again.
+	if _, err := f.Latest(context.Background(), cred, 5, FolderSpam); err != nil {
+		t.Fatalf("second fetch with a stale credential snapshot: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("access token should be reused across rotations, token calls = %d (%v)", calls.Load(), gotTokens)
+	}
+}
+
+// TestXOAuth2ConcurrentFetchRefreshesOnce makes sure parallel fetches never
+// exchange the same refresh token twice (the loser would get invalid_grant).
+func TestXOAuth2ConcurrentFetchRefreshesOnce(t *testing.T) {
+	imapSrv, err := imaptest.StartXOAuth2("user@outlook.com", "unused", imaptest.GenericBoxes(),
+		&imaptest.XOAuth2{Username: "user@outlook.com", Token: "imap-access-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = imapSrv.Close() })
+
+	var calls atomic.Int32
+	used := &atomic.Int32{}
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		n := used.Add(1)
+		time.Sleep(60 * time.Millisecond)
+		calls.Add(1)
+		if n > 1 {
+			http.Error(w, `{"error":"invalid_grant","error_description":"AADSTS70000: refresh token already used"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "imap-access-token", "refresh_token": "refresh-2", "expires_in": 3600,
+		})
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	f := New(Config{
+		Host: imapSrv.Host, Port: imapSrv.Port, Timeout: 10 * time.Second, Plaintext: true,
+		GraphTokenURL: tokenSrv.URL,
+	})
+	cred := oauthCreds()
+
+	const workers = 4
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			_, err := f.Latest(context.Background(), cred, 5, FolderInbox)
+			errs <- err
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("concurrent fetch failed: %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected a single token exchange, got %d", calls.Load())
+	}
+}
+
+func TestXOAuth2StripsWhitespaceFromToken(t *testing.T) {
+	imapSrv, err := imaptest.StartXOAuth2("user@outlook.com", "unused", imaptest.GenericBoxes(),
+		&imaptest.XOAuth2{Username: "user@outlook.com", Token: "imap-access-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = imapSrv.Close() })
+
+	got := make(chan string, 1)
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		select {
+		case got <- r.Form.Get("refresh_token"):
+		default:
+		}
+		if strings.ContainsAny(r.Form.Get("refresh_token")+r.Form.Get("client_id"), " \t\n") {
+			http.Error(w, `{"error":"invalid_grant","error_description":"whitespace in token"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "imap-access-token", "refresh_token": "r", "expires_in": 3600,
+		})
+	}))
+	t.Cleanup(tokenSrv.Close)
+
+	f := New(Config{
+		Host: imapSrv.Host, Port: imapSrv.Port, Timeout: 10 * time.Second, Plaintext: true,
+		GraphTokenURL: tokenSrv.URL,
+	})
+	cred := oauthCreds()
+	// A copied token with wrap spaces and newlines must still work.
+	cred.OAuthRefreshToken = "ref res h-\n1"
+	cred.OAuthClientID = "client- 1"
+	if _, err := f.Latest(context.Background(), cred, 5, FolderInbox); err != nil {
+		t.Fatalf("whitespace token should be cleaned: %v", err)
+	}
+	if v := <-got; v != "refresh-1" {
+		t.Fatalf("refresh token sent = %q", v)
+	}
+}

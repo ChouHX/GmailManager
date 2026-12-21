@@ -30,7 +30,6 @@ import {
 import { useToast } from '../components/ToastProvider'
 import { PageHeader, EmptyState } from '../components/PageHeader'
 import { AccountDialog } from './AccountDialog'
-import { PasswordChangeDialog } from './PasswordChangeDialog'
 import { copyText, formatDateTime, relativeTime } from '../utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -97,7 +96,6 @@ export function AccountsPage() {
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null)
   const [bulkDelete, setBulkDelete] = useState(false)
   const [clearOpen, setClearOpen] = useState(false)
-  const [pwOpen, setPwOpen] = useState(false)
   const [clearInput, setClearInput] = useState('')
   const [clearBusy, setClearBusy] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -408,17 +406,6 @@ export function AccountsPage() {
               <StickyNote className="size-3.5" />
               批量备注
             </Button>
-            {(current?.key === 'gmx' || current?.key === 'mailcom') && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={total === 0}
-                onClick={() => setPwOpen(true)}
-              >
-                <KeyRound className="size-3.5" />
-                {selected.length ? `批量改密 (${selected.length})` : '批量改密'}
-              </Button>
-            )}
             <Button
               variant="outline"
               size="sm"
@@ -890,16 +877,6 @@ export function AccountsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <PasswordChangeDialog
-        open={pwOpen}
-        ids={selected}
-        providerKey={current?.key ?? ''}
-        providerLabel={current?.label ?? ''}
-        tabTotal={total}
-        onClose={() => setPwOpen(false)}
-        onDone={() => void load({ silent: true })}
-      />
 
       <TotpDialog account={totpFor} totp={totp} onClose={() => setTotpFor(null)} onCopy={copyValue} />
 

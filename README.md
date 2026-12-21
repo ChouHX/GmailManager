@@ -60,12 +60,13 @@
 - 失败原因直接显示在表格里，悬停可看完整错误
 
 ### 3. 批量改密（GMX / mail.com）
-- 账号管理页在 **GMX** / **Mail.com** 标签下提供「批量改密」按钮：勾选账号只改所选，未勾选改当前标签全部账号
+- 顶部导航 **批量改密** 独立页面：选择 GMX / Mail.com 标签、勾选要改的账号（支持全选，未勾选时改当前标签全部账号）
 - 走服务商网页账号中心（1&1 Mail & Media CISS）：登录 → 改密页 → 提交 → 用新密码在全新会话里回验
   - 新密码 = 原密码 + 后缀（默认 `!Aa9`，不足 8 位补 `9`）
   - 可设并发数（1-8）、请求间隔（默认 5 秒）、单请求超时（默认 40 秒）、失败重试次数（默认 2）
-  - 可选代理列表（每行一个，按账号顺序轮询）：`host:port`、`user:pass@host:port`、`host:port:user:pass`、`socks5://…`；留空直连
-- 后台任务 + 进度轮询：弹窗实时显示 每个账号 排队中 / 改密中 / 成功 / 待确认 / 失败 与原因，可中途取消
+  - 可选代理列表（每行一个）：`host:port`、`user:pass@host:port`、`host:port:user:pass`、`socks5://…`；留空直连
+  - **动态住宅代理自动轮换**：代理里含 `sid-xxx`（如 `socks5://-region-HK-sid-MWqZCv4V-t-5:@hk-premium.1024proxy.io:3000`）时，每个账号 / 每次重试都会换一个新的 sid，同一条代理即可换出口 IP；不含 `sid-` 的按账号顺序轮询
+- 后台任务 + 进度轮询：页面右侧实时显示 每个账号 排队中 / 改密中 / 成功 / 待确认 / 失败 与原因，可中途取消
 - 改密成功（含「改密成功但回验失败」的待确认）后，数据库中的账号密码自动更新为新密码，后续取件无需手工改
 - 原密码错误等确定性失败不重试；风控 / 超时等瞬时失败按重试次数退避重试
 - 接口：`POST /api/password-change`（启动，返回 jobId）、`GET /api/password-change/{id}`（进度）、`POST /api/password-change/{id}/cancel`（取消）
@@ -190,6 +191,7 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 ## 技术要点
 
 - **多服务商**：`internal/provider` 集中定义各服务商的 IMAP 地址、登录凭据与文件夹名；GMX 按域名在 `imap.gmx.net`（.de/.net/.at）与 `imap.gmx.com`（.com/.us）之间自动选择并可回退；Outlook 使用 `outlook.office365.com`，垃圾箱/已删除对应 `Junk Email` / `Deleted Items`。
+- **Outlook OAuth 令牌缓存**：access token 按「Client ID + 邮箱」缓存（不按 refresh token——Microsoft 每次换取都会轮换 refresh token 并作废旧值，按它做 key 会导致每个请求都刷新、并发请求必有一个 `AADSTS70000 invalid_grant`）；同账号刷新加互斥锁（并发只换一次），并记住最新 refresh token、剔除复制带入的空白字符，轮换后写回数据库。
 - **Outlook 取件**：`internal/imapx/xoauth2.go` 实现 IMAP XOAUTH2（`user=…\x01auth=Bearer …\x01\x01`）；`internal/imapx/graph.go` 实现 OAuth2 刷新令牌流程（`/{tenant}/oauth2/v2.0/token`（默认 `consumers` 租户），`grant_type=refresh_token`，显式作用域 `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`（失败再试 `outlook.office365.com`；不使用 `.default`，个人账号会报 AADSTS90023），访问令牌按有效期缓存，轮换后的 refresh token 通过回调写回数据库）以及 Graph v1.0 取件（`/me/mailFolders/{inbox|junkemail|deleteditems}/messages`、`/me/messages/{id}` 正文与附件、`/me` 校验）。有 Client ID + Refresh Token 时走 IMAP XOAUTH2，只有静态 Graph 令牌时走 Graph，否则用账号密码登录 IMAP；对超时/断连/Outlook 限流等瞬时错误自动重试（最多 4 次，退避 1/2/3 秒）。
 - **取件**：`github.com/emersion/go-imap` 直连各服务商 IMAP（TLS），登录后优先用 `\Junk` / `\Trash` 特殊用途标记定位垃圾箱与已删除目录，没有标记时按各服务商的文件夹名（Spam / Spamverdacht / Trash / Gelöscht / Papierkorb…）匹配，三个目录合并后按时间倒序截取。
 - **验证码提取**：列表与正文都会扫描 6 位数字，带「验证码 / code / verification / OTP」等关键词附近的优先，过滤 000000 这类重复数字，前端可一键复制。

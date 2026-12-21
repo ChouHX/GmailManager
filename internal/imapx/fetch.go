@@ -108,10 +108,15 @@ type Fetcher struct {
 	cfg Config
 	// proxy dialer built once from cfg.ProxyURL (nil = direct).
 	dialer proxy.Dialer
-	// tokenMu guards tokens, the cache of Graph access tokens keyed by
-	// client id + refresh token.
+	// tokenMu guards tokens (the cache of OAuth access tokens), refresh (the
+	// latest known refresh token per account) and locks (per-account refresh
+	// mutexes) so concurrent fetches never exchange the same refresh token
+	// twice — Microsoft rotates it on every exchange and invalidates the old
+	// one (AADSTS70000 invalid_grant).
 	tokenMu sync.Mutex
 	tokens  map[string]tokenCacheEntry
+	refresh map[string]string
+	locks   map[string]*sync.Mutex
 }
 
 // New creates a Fetcher.
