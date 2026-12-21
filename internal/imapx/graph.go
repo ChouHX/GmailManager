@@ -50,12 +50,14 @@ func (f *Fetcher) graphBase() string {
 // defaultGraphTokenURL is the Microsoft identity token endpoint base.
 const defaultGraphTokenURL = "https://login.microsoftonline.com"
 
-// graphTenant returns the configured tenant ("common" by default).
+// graphTenant returns the configured tenant. Personal Microsoft accounts live
+// in the "consumers" tenant: the "common" / "organizations" endpoints reject
+// them or drop the IMAP permissions.
 func (f *Fetcher) graphTenant() string {
 	if t := strings.TrimSpace(f.cfg.GraphTenant); t != "" {
 		return t
 	}
-	return "common"
+	return "consumers"
 }
 
 // graphTokenURL returns the OAuth2 token endpoint. A configured URL with a
@@ -79,12 +81,30 @@ type tokenCacheEntry struct {
 	expiry time.Time
 }
 
-// imapScopes are the OAuth scopes requested for IMAP XOAUTH2. Personal
-// (outlook.com / hotmail.com) app registrations live on outlook.office.com;
-// work/school tenants use outlook.office365.com.
+// imapScopes are the OAuth scopes requested for IMAP XOAUTH2. Explicit
+// delegated scopes are required: `.default` has no applicable permissions for
+// personal Microsoft accounts and fails with AADSTS90023. Personal accounts
+// (outlook.com / hotmail.com) live on outlook.office.com, work/school tenants
+// on outlook.office365.com (tried as a fallback).
 var imapScopes = []string{
-	"https://outlook.office.com/.default offline_access",
-	"https://outlook.office365.com/.default offline_access",
+	"https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+	"https://outlook.office365.com/IMAP.AccessAsUser.All offline_access",
+}
+
+// scopeRetryable reports whether a token endpoint error means the scope is not
+// valid for this app/account, so the next scope can be tried. Besides
+// invalid_scope, Microsoft answers AADSTS90023 ("No applicable permissions
+// were found for this user") for `.default`-style scopes.
+func scopeRetryable(err error) bool {
+	oe, ok := err.(*oauthError)
+	if !ok {
+		return false
+	}
+	if oe.Code == "invalid_scope" {
+		return true
+	}
+	desc := strings.ToLower(oe.Description)
+	return strings.Contains(desc, "aadsts90023") || strings.Contains(desc, "no applicable permissions")
 }
 
 // exchangeRefreshToken trades a refresh token for an access token using one
@@ -180,9 +200,8 @@ func (f *Fetcher) imapAccessToken(ctx context.Context, cred Credentials, force b
 		token, nextRefresh, ttl, err := f.exchangeRefreshToken(ctx, cred.OAuthClientID, cred.OAuthRefreshToken, scope)
 		if err != nil {
 			lastErr = err
-			// invalid_scope means this audience is not valid for the app
-			// registration: try the next one.
-			if oe, ok := err.(*oauthError); ok && oe.Code == "invalid_scope" {
+			// Scope not valid for this app/account: try the next one.
+			if scopeRetryable(err) {
 				continue
 			}
 			return "", err

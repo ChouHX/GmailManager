@@ -29,7 +29,7 @@ const ENV_ROWS: [string, string, string][] = [
   ['GM_IMAP_PORT', '993', 'IMAP TLS 端口'],
   ['GM_IMAP_PROXY', '（空）', 'IMAP/Graph 走代理：socks5://127.0.0.1:10808'],
   ['GM_GRAPH_BASE_URL', 'graph.microsoft.com/v1.0', 'Microsoft Graph 端点（测试用可覆盖）'],
-  ['GM_GRAPH_TENANT', 'common', 'Microsoft 身份租户，个人号用 common'],
+  ['GM_GRAPH_TENANT', 'consumers', 'Microsoft 身份租户，个人号用 consumers'],
   ['GM_GRAPH_TOKEN_URL', 'login.microsoftonline.com', 'OAuth 令牌端点（测试用可覆盖）'],
   ['GM_FETCH_CONCURRENCY', '6', '服务端并发取件数'],
   ['GM_FETCH_TIMEOUT_SECONDS', '60', '单账号取件超时'],

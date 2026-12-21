@@ -168,7 +168,7 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 | `GM_IMAP_PROXY` | 空 | IMAP/Graph 走代理，如 `socks5://127.0.0.1:10808`；GMX/mail.com 在国内常需代理 |
 | `GM_GRAPH_BASE_URL` | 空（默认 graph.microsoft.com/v1.0） | Microsoft Graph 端点，一般无需设置 |
 | `GM_GRAPH_TOKEN_URL` | 空（默认 login.microsoftonline.com） | Microsoft 身份令牌端点，带路径时按原样使用 |
-| `GM_GRAPH_TENANT` | `common` | Microsoft 身份租户；个人 outlook.com 账号用 `common` |
+| `GM_GRAPH_TENANT` | `consumers` | Microsoft 身份租户；个人 outlook.com / hotmail.com 账号用 `consumers`（不要用 organizations） |
 | `GM_FETCH_CONCURRENCY` | `6` | 服务端并发取件上限 |
 | `GM_FETCH_TIMEOUT_SECONDS` | `60` | 单账号取件超时 |
 | `GM_FETCH_LIMIT` | `10` | 单账号默认取件数量 |
@@ -179,7 +179,7 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 ## 技术要点
 
 - **多服务商**：`internal/provider` 集中定义各服务商的 IMAP 地址、登录凭据与文件夹名；GMX 按域名在 `imap.gmx.net`（.de/.net/.at）与 `imap.gmx.com`（.com/.us）之间自动选择并可回退；Outlook 使用 `outlook.office365.com`，垃圾箱/已删除对应 `Junk Email` / `Deleted Items`。
-- **Outlook 取件**：`internal/imapx/xoauth2.go` 实现 IMAP XOAUTH2（`user=…\x01auth=Bearer …\x01\x01`）；`internal/imapx/graph.go` 实现 OAuth2 刷新令牌流程（`/{tenant}/oauth2/v2.0/token`，`grant_type=refresh_token`，先试 `outlook.office.com` 再试 `outlook.office365.com` 作用域，访问令牌按有效期缓存，轮换后的 refresh token 通过回调写回数据库）以及 Graph v1.0 取件（`/me/mailFolders/{inbox|junkemail|deleteditems}/messages`、`/me/messages/{id}` 正文与附件、`/me` 校验）。有 Client ID + Refresh Token 时走 IMAP XOAUTH2，只有静态 Graph 令牌时走 Graph，否则用账号密码登录 IMAP；对超时/断连/Outlook 限流等瞬时错误自动重试（最多 4 次，退避 1/2/3 秒）。
+- **Outlook 取件**：`internal/imapx/xoauth2.go` 实现 IMAP XOAUTH2（`user=…\x01auth=Bearer …\x01\x01`）；`internal/imapx/graph.go` 实现 OAuth2 刷新令牌流程（`/{tenant}/oauth2/v2.0/token`（默认 `consumers` 租户），`grant_type=refresh_token`，显式作用域 `https://outlook.office.com/IMAP.AccessAsUser.All offline_access`（失败再试 `outlook.office365.com`；不使用 `.default`，个人账号会报 AADSTS90023），访问令牌按有效期缓存，轮换后的 refresh token 通过回调写回数据库）以及 Graph v1.0 取件（`/me/mailFolders/{inbox|junkemail|deleteditems}/messages`、`/me/messages/{id}` 正文与附件、`/me` 校验）。有 Client ID + Refresh Token 时走 IMAP XOAUTH2，只有静态 Graph 令牌时走 Graph，否则用账号密码登录 IMAP；对超时/断连/Outlook 限流等瞬时错误自动重试（最多 4 次，退避 1/2/3 秒）。
 - **取件**：`github.com/emersion/go-imap` 直连各服务商 IMAP（TLS），登录后优先用 `\Junk` / `\Trash` 特殊用途标记定位垃圾箱与已删除目录，没有标记时按各服务商的文件夹名（Spam / Spamverdacht / Trash / Gelöscht / Papierkorb…）匹配，三个目录合并后按时间倒序截取。
 - **验证码提取**：列表与正文都会扫描 6 位数字，带「验证码 / code / verification / OTP」等关键词附近的优先，过滤 000000 这类重复数字，前端可一键复制。
 - **IMAP 代理**：`GM_IMAP_PROXY` 支持 SOCKS5 / HTTP 代理（`golang.org/x/net/proxy`），适合 GMX / mail.com 需要代理的网络环境。

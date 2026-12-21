@@ -83,7 +83,7 @@ func Load() Config {
 		IMAPProxyURL:     env("GM_IMAP_PROXY", ""),
 		GraphBaseURL:     env("GM_GRAPH_BASE_URL", ""),
 		GraphTokenURL:    env("GM_GRAPH_TOKEN_URL", ""),
-		GraphTenant:      env("GM_GRAPH_TENANT", "common"),
+		GraphTenant:      env("GM_GRAPH_TENANT", "consumers"),
 		PlaintextIMAP:    envBool("GM_IMAP_PLAINTEXT", false),
 		FetchConcurrency: envInt("GM_FETCH_CONCURRENCY", 6),
 		FetchTimeout:     time.Duration(envInt("GM_FETCH_TIMEOUT_SECONDS", 60)) * time.Second,

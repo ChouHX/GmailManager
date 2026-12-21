@@ -34,10 +34,12 @@ func fakeTokenEndpoint(t *testing.T, calls *atomic.Int32, rotated string) *httpt
 			http.Error(w, `{"error":"invalid_grant","error_description":"token expired"}`, http.StatusBadRequest)
 			return
 		}
-		// Personal accounts only accept outlook.office.com scopes; anything else
-		// is rejected the way AADSTS70011 does.
-		if !strings.Contains(r.Form.Get("scope"), "outlook.office.com") {
-			http.Error(w, `{"error":"invalid_scope","error_description":"AADSTS70011"}`, http.StatusBadRequest)
+		// Personal accounts need the explicit IMAP scope on outlook.office.com;
+		// `.default` has no applicable permissions (AADSTS90023).
+		scope := r.Form.Get("scope")
+		if !strings.Contains(scope, "outlook.office.com/IMAP.AccessAsUser.All") ||
+			strings.Contains(scope, ".default") {
+			http.Error(w, `{"error":"invalid_request","error_description":"AADSTS90023: No applicable permissions were found for this user."}`, http.StatusBadRequest)
 			return
 		}
 		body := map[string]any{
@@ -218,6 +220,9 @@ func TestXOAuth2ScopeFallback(t *testing.T) {
 	if len(scopes) != 2 || !strings.Contains(scopes[0], "outlook.office.com") || !strings.Contains(scopes[1], "office365") {
 		t.Fatalf("unexpected scope order: %v", scopes)
 	}
+	if strings.Contains(scopes[0], ".default") || strings.Contains(scopes[1], ".default") {
+		t.Fatalf("scopes must be explicit, not .default: %v", scopes)
+	}
 }
 
 func TestXOAuth2ClientSASL(t *testing.T) {
@@ -243,12 +248,11 @@ func TestXOAuth2ClientSASL(t *testing.T) {
 
 func TestOAuthTokenEndpointDefaults(t *testing.T) {
 	f := New(Config{})
-	if got := f.graphTokenURL(); !strings.HasPrefix(got, "https://login.microsoftonline.com/") ||
-		!strings.HasSuffix(got, "/oauth2/v2.0/token") || !strings.Contains(got, "/common/") {
+	if got := f.graphTokenURL(); got != "https://login.microsoftonline.com/consumers/oauth2/v2.0/token" {
 		t.Fatalf("default token url = %q", got)
 	}
-	f2 := New(Config{GraphTenant: "consumers"})
-	if got := f2.graphTokenURL(); !strings.Contains(got, "/consumers/oauth2/v2.0/token") {
+	f2 := New(Config{GraphTenant: "organizations"})
+	if got := f2.graphTokenURL(); !strings.Contains(got, "/organizations/oauth2/v2.0/token") {
 		t.Fatalf("tenant token url = %q", got)
 	}
 	f3 := New(Config{GraphTokenURL: "https://example.test/custom/token"})
