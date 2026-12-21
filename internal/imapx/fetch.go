@@ -935,7 +935,7 @@ func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string,
 	}
 	// Codes come from the readable text only: raw HTML is full of hex colours
 	// and CSS numbers that look like 6-digit codes.
-	detail.Codes = findCodes(detail.Subject, detail.Text, string(raw))
+	detail.Codes = findCodes(detail.Subject, detail.Text, htmlToText(detail.HTML))
 	return detail, nil
 }
 

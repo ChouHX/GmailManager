@@ -191,3 +191,30 @@ func TestBatchPreservesOrder(t *testing.T) {
 		t.Errorf("second should fail")
 	}
 }
+
+func TestMessageDetailIgnoresHTMLNoiseInCodes(t *testing.T) {
+	boxes := defaultBoxes()
+	html := `<html><body><div style="color:#000166;border:1px solid #377989">` +
+		`<p>Your verification code is 482913</p><p>订单号 365245</p></div></body></html>`
+	boxes[0].Messages = append(boxes[0].Messages, &imaptest.Message{
+		UID:  14,
+		Date: time.Now(),
+		Body: imaptest.HTMLMessage("Security code", "no-reply@example.com", time.Now(), html),
+	})
+	addr, _ := startTestServer(t, boxes)
+	f := newTestFetcher(addr)
+	cred := Credentials{Email: "user@gmail.com", Secret: "apppass"}
+
+	detail, err := f.Message(context.Background(), cred, "INBOX", 14)
+	if err != nil {
+		t.Fatalf("message: %v", err)
+	}
+	if len(detail.Codes) == 0 || detail.Codes[0] != "482913" {
+		t.Fatalf("expected the verification code first, got %#v", detail.Codes)
+	}
+	for _, c := range detail.Codes {
+		if c == "000166" || c == "377989" {
+			t.Fatalf("HTML hex colour leaked into codes: %#v", detail.Codes)
+		}
+	}
+}
