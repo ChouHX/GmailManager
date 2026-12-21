@@ -139,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	// Batch password change (GMX / mail.com). Kept outside /api/accounts/ to
 	// avoid clashing with /api/accounts/{id}/... routes.
 	mux.HandleFunc("POST /api/password-change", s.auth(s.handlePasswordChangeStart))
+	mux.HandleFunc("GET /api/password-change", s.auth(s.handlePasswordChangeList))
 	mux.HandleFunc("GET /api/password-change/{id}", s.auth(s.handlePasswordChangeStatus))
 	mux.HandleFunc("POST /api/password-change/{id}/cancel", s.auth(s.handlePasswordChangeCancel))
 

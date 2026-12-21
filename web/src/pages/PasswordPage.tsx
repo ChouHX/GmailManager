@@ -112,6 +112,43 @@ export function PasswordPage() {
     void loadProviders()
   }, [loadProviders])
 
+  // Restore the latest job on mount: jobs run in a server goroutine, so after
+  // a tab switch or a page reload the progress is still there.
+  useEffect(() => {
+    let alive = true
+    void (async () => {
+      try {
+        const res = await api.passwordChangeJobs()
+        if (!alive) return
+        const list = res.items ?? []
+        // A running job always wins. A finished one is only restored when it
+        // ended recently (within 30 minutes) so the page does not show stale
+        // results from days ago.
+        const recent = list.filter(
+          (j) => j.state === 'running' || (j.finishedAt && Date.now() / 1000 - j.finishedAt < 1800),
+        )
+        const pick = recent.find((j) => j.state === 'running') ?? recent[0]
+        if (!pick) return
+        const detail = await api.passwordChangeJob(pick.id)
+        if (!alive) return
+        setJob(detail)
+        if (detail.state === 'running') {
+          finishedRef.current = false
+          poll(detail.id)
+        } else {
+          // Already finished while away: show the result without re-toasting.
+          finishedRef.current = true
+        }
+      } catch {
+        // No job history yet: nothing to restore.
+      }
+    })()
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   useEffect(() => {
     setSelected([])
     void loadAccounts()
@@ -141,6 +178,7 @@ export function PasswordPage() {
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
 
   const poll = (id: string) => {
+    if (timer.current) window.clearTimeout(timer.current)
     timer.current = window.setTimeout(async () => {
       try {
         const next = await api.passwordChangeJob(id)
@@ -167,6 +205,7 @@ export function PasswordPage() {
   const start = async () => {
     setError('')
     finishedRef.current = false
+    if (timer.current) window.clearTimeout(timer.current)
     setBusy(true)
     try {
       const res = await api.startPasswordChange({
@@ -455,6 +494,17 @@ export function PasswordPage() {
                 <span className="text-[11px] tabular-nums text-muted-foreground">
                   {job.done} / {job.total} · 成功 {job.ok} · 待确认 {job.pending} · 失败 {job.failed}
                 </span>
+                <div className="flex-1" />
+                {!running && (
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => setJob(null)}
+                    aria-label="关闭任务面板"
+                  >
+                    ×
+                  </Button>
+                )}
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                 <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${percent}%` }} />

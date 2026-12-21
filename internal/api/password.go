@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,7 @@ type pwTarget struct {
 type pwJob struct {
 	ID         string
 	State      string
+	Provider   string
 	Total      int
 	Done       int
 	OK         int
@@ -99,6 +101,7 @@ type pwJob struct {
 type pwJobView struct {
 	ID         string      `json:"id"`
 	State      string      `json:"state"`
+	Provider   string      `json:"provider"`
 	Total      int         `json:"total"`
 	Done       int         `json:"done"`
 	OK         int         `json:"ok"`
@@ -107,6 +110,20 @@ type pwJobView struct {
 	Items      []pwJobItem `json:"items"`
 	StartedAt  int64       `json:"startedAt"`
 	FinishedAt int64       `json:"finishedAt"`
+}
+
+// pwJobSummary is one row of GET /api/password-change.
+type pwJobSummary struct {
+	ID         string `json:"id"`
+	State      string `json:"state"`
+	Provider   string `json:"provider"`
+	Total      int    `json:"total"`
+	Done       int    `json:"done"`
+	OK         int    `json:"ok"`
+	Pending    int    `json:"pending"`
+	Failed     int    `json:"failed"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt"`
 }
 
 func truncateRunesStr(s string, n int) string {
@@ -215,9 +232,23 @@ func (s *Server) handlePasswordChangeStart(w http.ResponseWriter, r *http.Reques
 
 	// Build the job items. Credentials are decrypted up front: the job runs
 	// after the request context is gone.
+	// Provider label of the job: explicit, or derived from a homogeneous
+	// selection (used by the UI to restore the job after a tab switch).
+	jobProvider := req.Provider
+	if jobProvider == "" && len(accounts) > 0 {
+		first := store.NormalizeProvider(accounts[0].Provider)
+		jobProvider = first
+		for _, a := range accounts[1:] {
+			if store.NormalizeProvider(a.Provider) != first {
+				jobProvider = ""
+				break
+			}
+		}
+	}
 	job := &pwJob{
 		ID:        newJobID(),
 		State:     pwJobStateRunning,
+		Provider:  jobProvider,
 		Items:     make([]pwJobItem, 0, len(accounts)),
 		StartedAt: time.Now().Unix(),
 	}
@@ -376,6 +407,36 @@ func (s *Server) pwJobCanceled(job *pwJob) bool {
 	return job.canceled
 }
 
+// GET /api/password-change — recent jobs, newest first. The password page uses
+// it to restore a running job after switching tabs or reloading the browser:
+// jobs run in a server goroutine, so the progress survives page navigation.
+func (s *Server) handlePasswordChangeList(w http.ResponseWriter, r *http.Request) {
+	s.pwMu.Lock()
+	items := make([]pwJobSummary, 0, len(s.pwJobs))
+	for _, j := range s.pwJobs {
+		items = append(items, pwJobSummary{
+			ID:         j.ID,
+			State:      j.State,
+			Provider:   j.Provider,
+			Total:      j.Total,
+			Done:       j.Done,
+			OK:         j.OK,
+			Pending:    j.Pending,
+			Failed:     j.Failed,
+			StartedAt:  j.StartedAt,
+			FinishedAt: j.FinishedAt,
+		})
+	}
+	s.pwMu.Unlock()
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].StartedAt != items[j].StartedAt {
+			return items[i].StartedAt > items[j].StartedAt
+		}
+		return items[i].ID > items[j].ID
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
 // GET /api/password-change/{id}
 func (s *Server) handlePasswordChangeStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -389,6 +450,7 @@ func (s *Server) handlePasswordChangeStatus(w http.ResponseWriter, r *http.Reque
 	view := pwJobView{
 		ID:         job.ID,
 		State:      job.State,
+		Provider:   job.Provider,
 		Total:      job.Total,
 		Done:       job.Done,
 		OK:         job.OK,

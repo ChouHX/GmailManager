@@ -81,9 +81,23 @@ export interface PasswordChangeItem {
   detail?: string
 }
 
+export interface PasswordChangeJobSummary {
+  id: string
+  state: 'running' | 'done' | 'canceled'
+  provider: string
+  total: number
+  done: number
+  ok: number
+  pending: number
+  failed: number
+  startedAt: number
+  finishedAt: number
+}
+
 export interface PasswordChangeJob {
   id: string
   state: 'running' | 'done' | 'canceled'
+  provider: string
   total: number
   done: number
   ok: number
@@ -244,6 +258,8 @@ export const api = {
   /** Starts a GMX / mail.com batch password change job. */
   startPasswordChange: (input: PasswordChangeInput) =>
     request<{ id: string; total: number }>('/api/password-change', json(input)),
+  /** Recent jobs, newest first — used to restore progress after a tab switch. */
+  passwordChangeJobs: () => request<{ items: PasswordChangeJobSummary[] }>('/api/password-change'),
   passwordChangeJob: (id: string) => request<PasswordChangeJob>(`/api/password-change/${id}`),
   cancelPasswordChange: (id: string) =>
     request<{ ok: boolean }>(`/api/password-change/${id}/cancel`, { method: 'POST' }),
