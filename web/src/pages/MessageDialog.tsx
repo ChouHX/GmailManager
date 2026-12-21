@@ -91,7 +91,7 @@ export function MessageDialog({
     setDetailBusy(true)
     setView('html')
     try {
-      const d = await api.message(accountId, msg.mailbox, msg.uid)
+      const d = await api.message(accountId, msg.mailbox, msg.uid, msg.remoteId)
       setDetail(d)
       if (!d.html) setView('text')
     } catch (err) {

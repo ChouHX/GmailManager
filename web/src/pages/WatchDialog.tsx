@@ -58,6 +58,7 @@ const ACC_PREFIX = 'acc:'
 
 const PROVIDER_LABELS: Record<string, string> = {
   gmail: 'Gmail',
+  outlook: 'Outlook',
   gmx: 'GMX',
   mailcom: 'Mail.com',
   webde: 'WEB.DE',

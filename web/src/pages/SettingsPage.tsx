@@ -27,7 +27,8 @@ const ENV_ROWS: [string, string, string][] = [
   ['GM_ADDR', ':8080', 'HTTP 监听地址'],
   ['GM_IMAP_HOST', 'imap.gmail.com', '默认 IMAP 服务器（默认值以外的值全局覆盖各服务商地址）'],
   ['GM_IMAP_PORT', '993', 'IMAP TLS 端口'],
-  ['GM_IMAP_PROXY', '（空）', 'IMAP 走代理：socks5://127.0.0.1:10808'],
+  ['GM_IMAP_PROXY', '（空）', 'IMAP/Graph 走代理：socks5://127.0.0.1:10808'],
+  ['GM_GRAPH_BASE_URL', 'graph.microsoft.com/v1.0', 'Microsoft Graph 端点（测试用可覆盖）'],
   ['GM_FETCH_CONCURRENCY', '6', '服务端并发取件数'],
   ['GM_FETCH_TIMEOUT_SECONDS', '60', '单账号取件超时'],
   ['GM_FETCH_LIMIT', '10', '单账号默认取件数量上限'],
@@ -109,14 +110,15 @@ export function SettingsPage() {
             GM_SECRET，未设置时自动生成并保存在数据目录的 secret.key，请随数据库一同备份。
           </Note>
           <Note icon={<KeyRound className="size-3" />} title="按服务商取件">
-            Gmail 使用 16 位应用专用密码（需先开启两步验证）；GMX / mail.com / WEB.DE
-            使用账号密码。账号管理页按服务商分标签，导入格式分别为
+            Gmail 使用 16 位应用专用密码（需先开启两步验证）；Outlook 可用 IMAP 账号密码/应用密码，或在账号上填写
+            Microsoft Graph 访问令牌走 Graph 取件；GMX / mail.com / WEB.DE 使用账号密码。
+            账号管理页按服务商分标签，导入格式分别为
             <code className="mx-1 font-mono text-[10.5px]">邮箱----密码----2FA----应用密码</code>
             与 <code className="mx-1 font-mono text-[10.5px]">邮箱----密码</code>。
           </Note>
           <Note icon={<Mail className="size-3" />} title="IMAP 服务器">
-            Gmail imap.gmail.com；GMX 按域名使用 imap.gmx.net（.de/.net/.at…）或
-            imap.gmx.com（.com/.us）；mail.com imap.mail.com；WEB.DE imap.web.de。
+            Gmail imap.gmail.com；Outlook outlook.office365.com（或 Microsoft Graph）；GMX 按域名使用
+            imap.gmx.net（.de/.net/.at…）或 imap.gmx.com（.com/.us）；mail.com imap.mail.com；WEB.DE imap.web.de。
             每个账号也可在编辑框中单独指定服务器与端口。
           </Note>
           <Note icon={<Mail className="size-3" />} title="取件范围">
@@ -134,6 +136,9 @@ export function SettingsPage() {
         <pre className="m-0 overflow-x-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
 {`# Gmail（应用专用密码）
 alice@gmail.com----MyPass123!----JBSWY3DPEHPK3PXP----abcd efgh ijkl mnop
+
+# Outlook（IMAP 账号密码，或改用 Graph 访问令牌）
+someone@outlook.com----accountpass
 
 # GMX / mail.com / WEB.DE（账号密码）
 someone@gmx.net----accountpass

@@ -482,3 +482,125 @@ func TestBulkNotes(t *testing.T) {
 		t.Fatalf("overlong note should be 400, got %d", code)
 	}
 }
+
+// TestOutlookGraphAccount covers the Outlook tab: create with a Graph token,
+// masked token in the list, and the token never leaked by list endpoints.
+func TestOutlookGraphAccount(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "someone@outlook.com", "provider": "outlook", "graphToken": "graph-token-123",
+	})
+	if code != 201 {
+		t.Fatalf("create outlook account: %d %s", code, body)
+	}
+	// Outlook without any credential is rejected.
+	code, body = e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "other@outlook.com", "provider": "outlook",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 without credentials: %d %s", code, body)
+	}
+	// Outlook IMAP account with account password still works.
+	code, body = e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "imap@outlook.com", "provider": "outlook", "password": "accpass",
+	})
+	if code != 201 {
+		t.Fatalf("create outlook imap account: %d %s", code, body)
+	}
+
+	// Provider catalogue lists the Outlook tab.
+	code, body = e.do(t, "GET", "/api/providers", nil)
+	if code != 200 {
+		t.Fatalf("providers: %d %s", code, body)
+	}
+	if !strings.Contains(string(body), `"key":"outlook"`) {
+		t.Fatalf("outlook missing from provider catalogue: %s", body)
+	}
+
+	// List: graph token masked, flag present.
+	code, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10&provider=outlook", nil)
+	if code != 200 {
+		t.Fatalf("list: %d %s", code, body)
+	}
+	if strings.Contains(string(body), "graph-token-123") {
+		t.Fatalf("graph token leaked in list: %s", body)
+	}
+	var page struct {
+		Total int `json:"total"`
+		Items []struct {
+			Email         string `json:"email"`
+			Provider      string `json:"provider"`
+			HasGraphToken bool   `json:"hasGraphToken"`
+			GraphToken    string `json:"graphToken"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(body, &page)
+	if page.Total != 2 {
+		t.Fatalf("outlook tab total = %d: %s", page.Total, body)
+	}
+	for _, it := range page.Items {
+		if it.Email == "someone@outlook.com" && (!it.HasGraphToken || it.GraphToken != mask) {
+			t.Fatalf("expected masked graph token: %+v", it)
+		}
+	}
+
+	// The secret endpoint exposes the plaintext token (logged reveal).
+	code, body = e.do(t, "GET", "/api/accounts/1/secret", nil)
+	if code != 200 || !strings.Contains(string(body), "graph-token-123") {
+		t.Fatalf("secret: %d %s", code, body)
+	}
+
+	// Updating with the mask keeps the stored token; verify still fails against
+	// the (unreachable) Graph endpoint rather than complaining about missing auth.
+	code, body = e.do(t, "PUT", "/api/accounts/1", map[string]any{
+		"email": "someone@outlook.com", "provider": "outlook", "graphToken": mask,
+		"password": mask, "totpSecret": "", "note": "", "imapHost": "", "imapPort": 0,
+	})
+	if code != 200 {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	code, body = e.do(t, "GET", "/api/accounts/1/secret", nil)
+	if code != 200 || !strings.Contains(string(body), "graph-token-123") {
+		t.Fatalf("mask update wiped the token: %d %s", code, body)
+	}
+}
+
+// TestOutlookImportDetectsProvider makes sure outlook.com / hotmail.com rows
+// land in the Outlook tab on import and export round-trips.
+func TestOutlookImportDetectsProvider(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "one@outlook.com----pass1\ntwo@hotmail.com----pass2",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created int `json:"created"`
+		Rows    []struct {
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 2 {
+		t.Fatalf("import summary: %s", body)
+	}
+	for _, r := range res.Rows {
+		if r.Provider != "outlook" {
+			t.Errorf("%s provider = %q, want outlook", r.Email, r.Provider)
+		}
+	}
+
+	code, body = e.do(t, "GET", "/api/accounts/export", nil)
+	if code != 200 {
+		t.Fatalf("export: %d %s", code, body)
+	}
+	if !strings.Contains(string(body), "one@outlook.com----pass1") {
+		t.Errorf("export = %s", body)
+	}
+}

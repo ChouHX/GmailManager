@@ -66,6 +66,7 @@ func TestProviderEndpointsPerDomain(t *testing.T) {
 		{provider.GMX, "a@gmx.us", "imap.gmx.com"},
 		{provider.MailCom, "a@mail.com", "imap.mail.com"},
 		{provider.WebDe, "a@web.de", "imap.web.de"},
+		{provider.Outlook, "a@outlook.com", "outlook.office365.com"},
 	}
 	for _, c := range cases {
 		eps := provider.Endpoints(c.key, c.email)
@@ -84,7 +85,11 @@ func TestProviderDetection(t *testing.T) {
 		"a@gmx.us":            provider.GMX,
 		"a@mail.com":          provider.MailCom,
 		"a@web.de":            provider.WebDe,
-		"a@outlook.com":       "",
+		"a@outlook.com":       provider.Outlook,
+		"a@hotmail.com":       provider.Outlook,
+		"a@live.com":          provider.Outlook,
+		"a@msn.com":           provider.Outlook,
+		"a@outlook.de":        provider.Outlook,
 		"something@example.x": "",
 	}
 	for email, want := range cases {
@@ -92,8 +97,11 @@ func TestProviderDetection(t *testing.T) {
 			t.Errorf("Detect(%q) = %q, want %q", email, got, want)
 		}
 	}
-	if got := provider.DetectOr("a@outlook.com", provider.GMX); got != provider.GMX {
+	if got := provider.DetectOr("someone@example.org", provider.GMX); got != provider.GMX {
 		t.Errorf("DetectOr fallback = %q", got)
+	}
+	if got := provider.DetectOr("a@outlook.com", provider.GMX); got != provider.Outlook {
+		t.Errorf("DetectOr should keep the detected provider, got %q", got)
 	}
 }
 

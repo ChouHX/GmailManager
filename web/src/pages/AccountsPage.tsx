@@ -568,7 +568,7 @@ export function AccountsPage() {
                     </MobileField>
                     <MobileField label={row.provider === 'gmail' ? '应用密码' : '取件密码'}>
                       <SecretCell
-                        value={row.provider === 'gmail' ? row.appPassword : row.password}
+                        value={primarySecret(row)}
                         onCopy={() => void copySecretOf(row, 'primary')}
                       />
                     </MobileField>
@@ -709,7 +709,7 @@ export function AccountsPage() {
                 </TableCell>
                 <TableCell>
                   <SecretCell
-                    value={row.provider === 'gmail' ? row.appPassword : row.password}
+                    value={primarySecret(row)}
                     onCopy={() => void copySecretOf(row, 'primary')}
                   />
                 </TableCell>
@@ -937,6 +937,13 @@ function IconAction({
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
   )
+}
+
+/** The credential a provider actually uses for IMAP/Graph authentication. */
+function primarySecret(row: Account): string {
+  if (row.provider === 'gmail') return row.appPassword
+  if (row.provider === 'outlook' && row.hasGraphToken && !row.hasPassword) return row.graphToken
+  return row.password
 }
 
 function SecretCell({ value, onCopy }: { value: string; onCopy: () => void }) {
@@ -1305,7 +1312,7 @@ function ImportDialog({
             </code>
             <br />
             {autoDetect
-              ? '按域名自动识别 Gmail / GMX / mail.com / WEB.DE，无法识别时归入 Gmail。'
+              ? '按域名自动识别 Gmail / Outlook / GMX / mail.com / WEB.DE，无法识别时归入 Gmail。'
               : isGmail
                 ? 'Gmail 使用应用专用密码取件；2FA 列可留空。'
                 : `${provider?.label} 使用账号密码取件，后台自动连接 ${provider?.host}。`}

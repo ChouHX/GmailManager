@@ -1,9 +1,10 @@
 // Package provider describes the mail back-ends the manager can fetch from.
 //
-// Gmail, GMX, mail.com and web.de all expose IMAP over TLS, but they differ in
-// server host names, folder names and the credential that must be used. This
-// package is the single place holding that knowledge so the fetcher, the API
-// and the UI all agree on the same list.
+// Gmail, Outlook, GMX, mail.com and web.de all expose IMAP over TLS (Outlook
+// also has a Microsoft Graph transport), but they differ in server host names,
+// folder names and the credential that must be used. This package is the single
+// place holding that knowledge so the fetcher, the API and the UI all agree on
+// the same list.
 package provider
 
 import "strings"
@@ -14,6 +15,7 @@ type Key string
 
 const (
 	Gmail   Key = "gmail"
+	Outlook Key = "outlook"
 	GMX     Key = "gmx"
 	MailCom Key = "mailcom"
 	WebDe   Key = "webde"
@@ -47,6 +49,15 @@ func All() []Definition {
 			Port:          DefaultPort,
 			PasswordLabel: "应用专用密码",
 			Hint:          "Gmail 需开启两步验证并使用 16 位应用专用密码登录 IMAP。",
+		},
+		{
+			Key:           Outlook,
+			Label:         "Outlook",
+			Short:         "Outlook",
+			Host:          "outlook.office365.com",
+			Port:          DefaultPort,
+			PasswordLabel: "账号密码 / 应用密码 / Graph 令牌",
+			Hint:          "Outlook 可用 IMAP（outlook.office365.com）配合应用密码，或在账号上填入 Microsoft Graph 访问令牌走 Graph 取件（含垃圾箱 Junk Email 与收件箱）。",
 		},
 		{
 			Key:           GMX,
@@ -131,6 +142,10 @@ func Detect(email string) Key {
 	switch {
 	case d == "gmail.com", d == "googlemail.com":
 		return Gmail
+	case d == "outlook.com", d == "hotmail.com", d == "live.com", d == "msn.com",
+		strings.HasPrefix(d, "outlook."), strings.HasPrefix(d, "hotmail."),
+		strings.HasPrefix(d, "live."):
+		return Outlook
 	case d == "gmx", strings.HasPrefix(d, "gmx."):
 		return GMX
 	case d == "mail.com":
@@ -164,6 +179,8 @@ func Endpoints(key Key, email string) []Endpoint {
 	switch key {
 	case Gmail:
 		return []Endpoint{{Host: "imap.gmail.com", Port: port}}
+	case Outlook:
+		return []Endpoint{{Host: "outlook.office365.com", Port: port}}
 	case GMX:
 		d := Domain(email)
 		if strings.HasSuffix(d, ".com") || strings.HasSuffix(d, ".us") {
@@ -192,6 +209,9 @@ func MailboxCandidates(key Key) (spam, trash []string) {
 	case Gmail:
 		return []string{"[Gmail]/Spam", "[Google Mail]/Spam", "Spam", "Junk"},
 			[]string{"[Gmail]/Trash", "[Google Mail]/Trash", "Trash", "Deleted Messages"}
+	case Outlook:
+		return []string{"Junk Email", "Junk", "Spam", "Bulk Mail"},
+			[]string{"Deleted Items", "Deleted Messages", "Deleted", "Trash"}
 	case GMX:
 		return []string{"Spam", "Spamverdacht", "Junk"},
 			[]string{"Trash", "Deleted Messages", "Gelöscht", "Papierkorb"}

@@ -23,6 +23,8 @@ type Config struct {
 	// IMAPProxyURL routes IMAP traffic through a SOCKS5/HTTP proxy, e.g.
 	// socks5://127.0.0.1:10808. Empty means direct.
 	IMAPProxyURL string
+	// GraphBaseURL overrides the Microsoft Graph endpoint (default v1.0).
+	GraphBaseURL string
 	// PlaintextIMAP disables TLS for IMAP. Only for local tests.
 	PlaintextIMAP    bool
 	FetchConcurrency int
@@ -76,6 +78,7 @@ func Load() Config {
 		IMAPHost:         env("GM_IMAP_HOST", "imap.gmail.com"),
 		IMAPPort:         envInt("GM_IMAP_PORT", 993),
 		IMAPProxyURL:     env("GM_IMAP_PROXY", ""),
+		GraphBaseURL:     env("GM_GRAPH_BASE_URL", ""),
 		PlaintextIMAP:    envBool("GM_IMAP_PLAINTEXT", false),
 		FetchConcurrency: envInt("GM_FETCH_CONCURRENCY", 6),
 		FetchTimeout:     time.Duration(envInt("GM_FETCH_TIMEOUT_SECONDS", 60)) * time.Second,

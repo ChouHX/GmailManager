@@ -21,6 +21,7 @@ const EMPTY: AccountInput = {
   password: '',
   totpSecret: '',
   appPassword: '',
+  graphToken: '',
   note: '',
   imapHost: '',
   imapPort: 0,
@@ -29,6 +30,7 @@ const MASK = '••••••••'
 
 const PROVIDER_LABELS: Record<string, string> = {
   gmail: 'Gmail',
+  outlook: 'Outlook',
   gmx: 'GMX',
   mailcom: 'Mail.com',
   webde: 'WEB.DE',
@@ -46,7 +48,7 @@ interface AccountDialogProps {
 export function AccountDialog({ open, account, provider, onClose, onSaved }: AccountDialogProps) {
   const { toast } = useToast()
   const [form, setForm] = useState<AccountInput>(EMPTY)
-  const [show, setShow] = useState({ password: false, totp: false, app: false })
+  const [show, setShow] = useState({ password: false, totp: false, app: false, graph: false })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [verify, setVerify] = useState<{ state: 'idle' | 'busy' | 'ok' | 'fail'; message: string }>({
@@ -58,6 +60,7 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
   // The provider decides which credential field is required.
   const providerKey = account?.provider ?? provider?.key ?? 'gmail'
   const isGmail = providerKey === 'gmail'
+  const isOutlook = providerKey === 'outlook'
   const [showAdvanced, setShowAdvanced] = useState(false)
 
   useEffect(() => {
@@ -65,7 +68,7 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
     setError('')
     setShowAdvanced(false)
     setVerify({ state: 'idle', message: '' })
-    setShow({ password: false, totp: false, app: false })
+    setShow({ password: false, totp: false, app: false, graph: false })
     if (account) {
       setForm({
         email: account.email,
@@ -73,6 +76,7 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
         password: account.hasPassword ? MASK : '',
         totpSecret: account.hasTotp ? MASK : '',
         appPassword: account.hasAppPassword ? MASK : '',
+        graphToken: account.hasGraphToken ? MASK : '',
         note: account.note,
         imapHost: account.imapHost ?? '',
         imapPort: account.imapPort ?? 0,
@@ -93,7 +97,8 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
     ? Boolean(form.appPassword.trim() && form.appPassword !== MASK)
     : Boolean(
         (form.password.trim() && form.password !== MASK) ||
-          (form.appPassword.trim() && form.appPassword !== MASK),
+          (form.appPassword.trim() && form.appPassword !== MASK) ||
+          (isOutlook && form.graphToken?.trim() && form.graphToken !== MASK),
       )
   const canSave = emailValid && (editing || hasCredential)
 
@@ -265,6 +270,24 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
             )}
           </div>
 
+          {isOutlook && (
+            <SecretField
+              id="graph"
+              label="Microsoft Graph 访问令牌（可选）"
+              value={form.graphToken ?? ''}
+              onChange={set('graphToken')}
+              visible={show.graph}
+              onToggle={() => setShow((s) => ({ ...s, graph: !s.graph }))}
+              onCopy={() => copy(form.graphToken ?? '', 'Graph 令牌')}
+              disabled={busy}
+              hint={
+                editing
+                  ? '保持掩码则不修改；填写后 Outlook 走 Graph 取件（含收件箱/垃圾邮件/已删除）'
+                  : '填写后 Outlook 走 Graph 取件；留空则用 IMAP 账号密码/应用密码'
+              }
+            />
+          )}
+
           <div className="space-y-1">
             <Label htmlFor="note" className="text-[11px] text-muted-foreground">
               备注
@@ -312,17 +335,22 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
                   variant="outline"
                   size="xs"
                   onClick={runVerify}
-                  disabled={verify.state === 'busy' || !account?.hasAppPassword}
+                  disabled={
+                    verify.state === 'busy' ||
+                    !(account?.hasAppPassword || account?.hasGraphToken || account?.hasPassword)
+                  }
                 >
                   {verify.state === 'busy' ? (
                     <Loader2 className="size-3 animate-spin" />
                   ) : (
                     <ShieldCheck className="size-3" />
                   )}
-                  验证 IMAP 登录
+                  {isOutlook ? '验证取件登录' : '验证 IMAP 登录'}
                 </Button>
                 <span className="text-[10.5px] text-muted-foreground">
-                  使用已保存的应用专用密码连接 imap.gmail.com
+                  {isOutlook
+                    ? '使用已保存的 Graph 令牌或账号密码验证取件'
+                    : '使用已保存的应用专用密码连接 imap.gmail.com'}
                 </span>
               </div>
             </>

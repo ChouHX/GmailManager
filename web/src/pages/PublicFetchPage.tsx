@@ -28,6 +28,7 @@ import { copyText, formatBytes, formatDate, formatDateTime } from '@/utils'
 interface Summary {
   uid: number
   mailbox: string
+  remoteId?: string
   subject: string
   from: string
   fromName: string
@@ -132,7 +133,8 @@ export function PublicFetchPage() {
     setView('html')
     try {
       const res = await fetch(
-        `/api/public/f/${encodeURIComponent(token)}/message?uid=${msg.uid}&mailbox=${encodeURIComponent(msg.mailbox)}`,
+        `/api/public/f/${encodeURIComponent(token)}/message?uid=${msg.uid}&mailbox=${encodeURIComponent(msg.mailbox)}` +
+          (msg.remoteId ? `&mid=${encodeURIComponent(msg.remoteId)}` : ''),
       )
       if (!res.ok) {
         const body = await res.json().catch(() => null)

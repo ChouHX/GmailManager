@@ -4,8 +4,8 @@ import "testing"
 
 func TestAllProvidersAreConsistent(t *testing.T) {
 	defs := All()
-	if len(defs) != 4 {
-		t.Fatalf("expected 4 providers, got %d", len(defs))
+	if len(defs) != 5 {
+		t.Fatalf("expected 5 providers, got %d", len(defs))
 	}
 	seen := map[Key]bool{}
 	for _, d := range defs {
@@ -74,5 +74,10 @@ func TestMailboxCandidates(t *testing.T) {
 	spam, _ := MailboxCandidates(Gmail)
 	if spam[0] != "[Gmail]/Spam" {
 		t.Errorf("gmail spam candidate[0] = %q", spam[0])
+	}
+	// Outlook uses Microsoft's folder names.
+	ospam, otrash := MailboxCandidates(Outlook)
+	if ospam[0] != "Junk Email" || otrash[0] != "Deleted Items" {
+		t.Errorf("outlook folders = %q / %q", ospam[0], otrash[0])
 	}
 }

@@ -1,6 +1,7 @@
-// Package imapx fetches messages from Gmail / GMX / mail.com / WEB.DE over
-// IMAP. Gmail requires an app password, the others use the account password;
-// the difference lives in Credentials.Provider.
+// Package imapx fetches messages from Gmail / Outlook / GMX / mail.com /
+// WEB.DE over IMAP. Gmail requires an app password, GMX / mail.com / web.de
+// use the account password, and Outlook can use either IMAP or the Microsoft
+// Graph transport (Credentials.GraphToken).
 package imapx
 
 import (
@@ -53,6 +54,8 @@ type Credentials struct {
 	Secret string
 	// Provider selects IMAP hosts and folder names. Empty means Gmail.
 	Provider provider.Key
+	// GraphToken switches Outlook accounts to the Microsoft Graph transport.
+	GraphToken string
 	// Host / Port override the provider defaults when set.
 	Host string
 	Port int
@@ -72,6 +75,8 @@ type Config struct {
 	// ProxyURL routes IMAP connections through a SOCKS5 / HTTP proxy, e.g.
 	// socks5://127.0.0.1:10808. Empty connects directly.
 	ProxyURL string
+	// GraphBaseURL overrides the Microsoft Graph endpoint (tests).
+	GraphBaseURL string
 }
 
 // Fetcher connects to IMAP servers.
@@ -111,20 +116,23 @@ func (f *Fetcher) ProxyEnabled() bool { return f.dialer != nil }
 
 // Summary is the lightweight message header shown in list views.
 type Summary struct {
-	UID         uint32   `json:"uid"`
-	Mailbox     string   `json:"mailbox"`
-	Subject     string   `json:"subject"`
-	From        string   `json:"from"`
-	FromName    string   `json:"fromName"`
-	To          string   `json:"to"`
-	Date        int64    `json:"date"`
-	Size        uint32   `json:"size"`
-	Seen        bool     `json:"seen"`
-	Flags       []string `json:"flags"`
-	Snippet     string   `json:"snippet,omitempty"`
-	MessageID   string   `json:"messageId,omitempty"`
-	HasAttachmt bool     `json:"hasAttachment"`
-	FolderLabel string   `json:"folderLabel"`
+	UID       uint32   `json:"uid"`
+	Mailbox   string   `json:"mailbox"`
+	Subject   string   `json:"subject"`
+	From      string   `json:"from"`
+	FromName  string   `json:"fromName"`
+	To        string   `json:"to"`
+	Date      int64    `json:"date"`
+	Size      uint32   `json:"size"`
+	Seen      bool     `json:"seen"`
+	Flags     []string `json:"flags"`
+	Snippet   string   `json:"snippet,omitempty"`
+	MessageID string   `json:"messageId,omitempty"`
+	// RemoteID is the provider-native message id (Microsoft Graph). When set
+	// the detail endpoint uses it instead of the numeric UID.
+	RemoteID    string `json:"remoteId,omitempty"`
+	HasAttachmt bool   `json:"hasAttachment"`
+	FolderLabel string `json:"folderLabel"`
 	// Codes are 6-digit verification codes found in subject / snippet / body.
 	Codes []string `json:"codes,omitempty"`
 }
@@ -158,6 +166,8 @@ type FetchResult struct {
 	DurationMS int64     `json:"durationMs"`
 	Provider   string    `json:"provider,omitempty"`
 	Host       string    `json:"host,omitempty"`
+	// Transport is "imap" or "graph".
+	Transport string `json:"transport,omitempty"`
 }
 
 var sanitizer = newSanitizer()
@@ -361,6 +371,9 @@ func (f *Fetcher) open(ctx context.Context, cred Credentials, timeout time.Durat
 
 // Verify logs in and selects INBOX, closing the connection afterwards.
 func (f *Fetcher) Verify(ctx context.Context, cred Credentials) error {
+	if strings.TrimSpace(cred.GraphToken) != "" {
+		return f.graphVerify(ctx, cred)
+	}
 	s, err := f.open(ctx, cred, f.cfg.Timeout)
 	if err != nil {
 		return err
@@ -505,8 +518,11 @@ func findBox(s *session, kind string) string {
 
 // Latest returns up to limit newest messages across the requested folder.
 func (f *Fetcher) Latest(ctx context.Context, cred Credentials, limit int, folder string) (FetchResult, error) {
+	if strings.TrimSpace(cred.GraphToken) != "" {
+		return f.graphLatest(ctx, cred, limit, folder)
+	}
 	start := time.Now()
-	res := FetchResult{Email: cred.Email, Provider: string(cred.Provider)}
+	res := FetchResult{Email: cred.Email, Provider: string(cred.Provider), Transport: "imap"}
 	if res.Provider == "" {
 		res.Provider = string(provider.Gmail)
 	}
@@ -737,8 +753,23 @@ func htmlToText(raw string) string {
 	return out
 }
 
-// Message fetches the full content of one message.
+// MessageRef fetches one message for either transport: Graph accounts use the
+// remote message id, IMAP accounts the numeric UID.
+func (f *Fetcher) MessageRef(ctx context.Context, cred Credentials, mailbox string, uid uint32, remoteID string) (Detail, error) {
+	if strings.TrimSpace(cred.GraphToken) != "" {
+		if remoteID == "" {
+			return Detail{}, errors.New("Graph 取件缺少邮件 ID")
+		}
+		return f.MessageByRemoteID(ctx, cred, mailbox, remoteID)
+	}
+	return f.Message(ctx, cred, mailbox, uid)
+}
+
+// Message fetches the full content of one message over IMAP.
 func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string, uid uint32) (Detail, error) {
+	if strings.TrimSpace(cred.GraphToken) != "" {
+		return Detail{}, errors.New("Graph 取件需要使用邮件 ID 而非 UID")
+	}
 	s, err := f.open(ctx, cred, f.cfg.Timeout)
 	if err != nil {
 		return Detail{}, err

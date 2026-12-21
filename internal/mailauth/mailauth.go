@@ -1,6 +1,7 @@
 // Package mailauth turns a stored account into IMAP credentials for the right
 // provider: Gmail authenticates with its app password, GMX / mail.com /
-// WEB.DE with the account password.
+// WEB.DE with the account password, Outlook can additionally use a Microsoft
+// Graph access token (GraphToken) instead of IMAP.
 package mailauth
 
 import (
@@ -26,6 +27,18 @@ func Resolve(box *secret.Box, a store.Account) (imapx.Credentials, error) {
 		Provider: key,
 		Host:     a.IMAPHost,
 		Port:     a.IMAPPort,
+	}
+	// Outlook with a Graph access token: fetch through Microsoft Graph, no
+	// IMAP password needed.
+	if key == provider.Outlook {
+		token, err := box.Decrypt(a.GraphToken)
+		if err != nil {
+			return imapx.Credentials{}, err
+		}
+		if strings.TrimSpace(token) != "" {
+			cred.GraphToken = strings.TrimSpace(token)
+			return cred, nil
+		}
 	}
 	if key == provider.Gmail {
 		appPass, err := box.Decrypt(a.AppPassword)
@@ -62,10 +75,18 @@ func Resolve(box *secret.Box, a store.Account) (imapx.Credentials, error) {
 // IsGmail reports whether an account belongs to Gmail.
 func IsGmail(a store.Account) bool { return Key(a) == provider.Gmail }
 
+// HasGraphToken reports whether the account should be fetched over Graph.
+func HasGraphToken(a store.Account) bool {
+	return Key(a) == provider.Outlook && strings.TrimSpace(a.GraphToken) != ""
+}
+
 // MissingSecretMessage explains what is missing for an account.
 func MissingSecretMessage(a store.Account) string {
 	if IsGmail(a) {
 		return "无应用专用密码"
+	}
+	if Key(a) == provider.Outlook {
+		return "无 Graph 令牌或账号密码"
 	}
 	return "无账号密码"
 }

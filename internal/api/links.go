@@ -284,8 +284,9 @@ func (s *Server) handlePublicMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	uid, err := strconv.ParseUint(r.URL.Query().Get("uid"), 10, 32)
-	if err != nil || uid == 0 {
+	uid, _ := strconv.ParseUint(r.URL.Query().Get("uid"), 10, 32)
+	remoteID := strings.TrimSpace(r.URL.Query().Get("mid"))
+	if uid == 0 && remoteID == "" {
 		writeErr(w, http.StatusBadRequest, "无效的邮件 UID")
 		return
 	}
@@ -301,7 +302,7 @@ func (s *Server) handlePublicMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release()
 
-	detail, err := s.fetcher.Message(r.Context(), cred, mailbox, uint32(uid))
+	detail, err := s.fetcher.MessageRef(r.Context(), cred, mailbox, uint32(uid), remoteID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

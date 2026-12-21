@@ -58,6 +58,7 @@ func New(cfg config.Config, st *store.Store, box *secret.Box, assets http.Handle
 		fetcher: imapx.New(imapx.Config{
 			Host: cfg.IMAPHost, Port: cfg.IMAPPort, Timeout: cfg.FetchTimeout,
 			Plaintext: cfg.PlaintextIMAP, ProxyURL: cfg.IMAPProxyURL,
+			GraphBaseURL: cfg.GraphBaseURL,
 		}),
 		sessions: newSessionManager(cfg.Secret, cfg.SessionTTL, cfg.CookieSecure),
 		assets:   assets,
@@ -242,10 +243,12 @@ type accountDTO struct {
 	Password         string `json:"password"`
 	TOTPSecret       string `json:"totpSecret"`
 	AppPassword      string `json:"appPassword"`
+	GraphToken       string `json:"graphToken"`
 	Note             string `json:"note"`
 	HasPassword      bool   `json:"hasPassword"`
 	HasTOTP          bool   `json:"hasTotp"`
 	HasAppPassword   bool   `json:"hasAppPassword"`
+	HasGraphToken    bool   `json:"hasGraphToken"`
 	LastFetchAt      int64  `json:"lastFetchAt"`
 	LastFetchStatus  string `json:"lastFetchStatus"`
 	LastFetchError   string `json:"lastFetchError"`
@@ -270,6 +273,7 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		HasPassword:      a.Password != "",
 		HasTOTP:          a.TOTPSecret != "",
 		HasAppPassword:   a.AppPassword != "",
+		HasGraphToken:    a.GraphToken != "",
 		LastFetchAt:      a.LastFetchAt,
 		LastFetchStatus:  a.LastFetchStatus,
 		LastFetchError:   a.LastFetchError,
@@ -284,6 +288,7 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		dto.Password, _ = s.box.Decrypt(a.Password)
 		dto.TOTPSecret, _ = s.box.Decrypt(a.TOTPSecret)
 		dto.AppPassword, _ = s.box.Decrypt(a.AppPassword)
+		dto.GraphToken, _ = s.box.Decrypt(a.GraphToken)
 	} else {
 		if dto.HasPassword {
 			dto.Password = mask
@@ -293,6 +298,9 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		}
 		if dto.HasAppPassword {
 			dto.AppPassword = mask
+		}
+		if dto.HasGraphToken {
+			dto.GraphToken = mask
 		}
 	}
 	return dto
@@ -421,6 +429,7 @@ type accountReq struct {
 	Password    string `json:"password"`
 	TOTPSecret  string `json:"totpSecret"`
 	AppPassword string `json:"appPassword"`
+	GraphToken  string `json:"graphToken"`
 	Note        string `json:"note"`
 	IMAPHost    string `json:"imapHost"`
 	IMAPPort    int    `json:"imapPort"`
@@ -498,8 +507,9 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请填写应用专用密码")
 		return
 	}
-	if key != provider.Gmail && strings.TrimSpace(req.Password) == "" && strings.TrimSpace(req.AppPassword) == "" {
-		writeErr(w, http.StatusBadRequest, "请填写账号密码")
+	if key != provider.Gmail && strings.TrimSpace(req.Password) == "" &&
+		strings.TrimSpace(req.AppPassword) == "" && strings.TrimSpace(req.GraphToken) == "" {
+		writeErr(w, http.StatusBadRequest, "请填写账号密码或 Graph 访问令牌")
 		return
 	}
 	acc := store.Account{
@@ -516,6 +526,10 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if acc.AppPassword, err = s.box.Encrypt(strings.ReplaceAll(strings.TrimSpace(req.AppPassword), " ", "")); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if acc.GraphToken, err = s.box.Encrypt(strings.TrimSpace(req.GraphToken)); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -572,6 +586,7 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	acc.Password = existing.Password
 	acc.TOTPSecret = existing.TOTPSecret
 	acc.AppPassword = existing.AppPassword
+	acc.GraphToken = existing.GraphToken
 
 	if req.Password != "" && req.Password != mask {
 		if acc.Password, err = s.box.Encrypt(strings.TrimSpace(req.Password)); err != nil {
@@ -594,6 +609,14 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		acc.AppPassword = enc
+	}
+	if req.GraphToken != mask {
+		enc, err := s.box.Encrypt(strings.TrimSpace(req.GraphToken))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		acc.GraphToken = enc
 	}
 
 	if err := s.store.Update(r.Context(), acc); errors.Is(err, store.ErrDuplicate) {
@@ -709,7 +732,11 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "message": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "IMAP 登录成功"})
+	okMsg := "IMAP 登录成功"
+	if strings.TrimSpace(cred.GraphToken) != "" {
+		okMsg = "Graph 认证成功"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": okMsg})
 }
 
 // handleSecret returns the decrypted credential of one account so the UI can
@@ -731,9 +758,13 @@ func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	password, _ := s.box.Decrypt(acc.Password)
 	appPassword, _ := s.box.Decrypt(acc.AppPassword)
+	graphToken, _ := s.box.Decrypt(acc.GraphToken)
 	primary := password
 	if store.NormalizeProvider(acc.Provider) == string(provider.Gmail) || primary == "" {
 		primary = appPassword
+	}
+	if primary == "" {
+		primary = graphToken
 	}
 	log.Printf("secret revealed for account %d (%s)", acc.ID, acc.Email)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -741,6 +772,7 @@ func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
 		"provider":    store.NormalizeProvider(acc.Provider),
 		"password":    password,
 		"appPassword": appPassword,
+		"graphToken":  graphToken,
 		"primary":     primary,
 	})
 }
@@ -878,9 +910,13 @@ func (s *Server) handleBatchFetch(w http.ResponseWriter, r *http.Request) {
 	// Build credentials; accounts without app password fail fast.
 	results := make([]imapx.FetchResult, len(accounts))
 	credByID := make(map[int64]imapx.Credentials, len(accounts))
+	credErr := make(map[int64]string, len(accounts))
 	for _, a := range accounts {
-		if c, err := s.creds(a); err == nil {
+		c, err := s.creds(a)
+		if err == nil {
 			credByID[a.ID] = c
+		} else {
+			credErr[a.ID] = err.Error()
 		}
 	}
 
@@ -896,7 +932,10 @@ func (s *Server) handleBatchFetch(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			cred, ok := credByID[a.ID]
 			if !ok {
-				msg := "该账号未配置应用专用密码"
+				msg := credErr[a.ID]
+				if msg == "" {
+					msg = "该账号缺少取件凭据"
+				}
 				results[i] = imapx.FetchResult{AccountID: a.ID, Email: a.Email, OK: false, Error: msg, Messages: []imapx.Summary{}, FetchedAt: time.Now().Unix()}
 				s.markFailure(r.Context(), a.ID, msg)
 				return
@@ -937,8 +976,9 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "无效的 ID")
 		return
 	}
-	uid, err := strconv.ParseUint(r.URL.Query().Get("uid"), 10, 32)
-	if err != nil || uid == 0 {
+	uid, _ := strconv.ParseUint(r.URL.Query().Get("uid"), 10, 32)
+	remoteID := strings.TrimSpace(r.URL.Query().Get("mid"))
+	if uid == 0 && remoteID == "" {
 		writeErr(w, http.StatusBadRequest, "无效的邮件 UID")
 		return
 	}
@@ -961,7 +1001,7 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.release()
 
-	detail, err := s.fetcher.Message(r.Context(), cred, mailbox, uint32(uid))
+	detail, err := s.fetcher.MessageRef(r.Context(), cred, mailbox, uint32(uid), remoteID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return

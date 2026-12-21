@@ -1,4 +1,4 @@
-export type ProviderKey = 'gmail' | 'gmx' | 'mailcom' | 'webde'
+export type ProviderKey = 'gmail' | 'outlook' | 'gmx' | 'mailcom' | 'webde'
 
 export interface Provider {
   key: ProviderKey
@@ -21,10 +21,13 @@ export interface Account {
   password: string
   totpSecret: string
   appPassword: string
+  /** Microsoft Graph access token (Outlook only). */
+  graphToken: string
   note: string
   hasPassword: boolean
   hasTotp: boolean
   hasAppPassword: boolean
+  hasGraphToken: boolean
   lastFetchAt: number
   lastFetchStatus: '' | 'ok' | 'error'
   lastFetchError: string
@@ -57,6 +60,8 @@ export interface AccountInput {
   password: string
   totpSecret: string
   appPassword: string
+  /** Microsoft Graph access token for Outlook accounts (optional). */
+  graphToken?: string
   note: string
   imapHost?: string
   imapPort?: number
@@ -75,6 +80,8 @@ export interface MessageSummary {
   flags: string[] | null
   snippet?: string
   messageId?: string
+  /** Provider-native message id (Microsoft Graph). */
+  remoteId?: string
   hasAttachment: boolean
   folderLabel: string
   /** 6-digit verification codes found in the subject / snippet / body. */
@@ -231,9 +238,10 @@ export const api = {
   testWebhook: (url: string) =>
     request<{ ok: boolean; message: string }>('/api/watches/webhook-test', json({ url })),
 
-  message: (id: number, mailbox: string, uid: number) =>
+  message: (id: number, mailbox: string, uid: number, remoteId?: string) =>
     request<MessageDetail>(
-      `/api/fetch/${id}/message?mailbox=${encodeURIComponent(mailbox)}&uid=${uid}`,
+      `/api/fetch/${id}/message?mailbox=${encodeURIComponent(mailbox)}&uid=${uid}` +
+        (remoteId ? `&mid=${encodeURIComponent(remoteId)}` : ''),
     ),
 }
 

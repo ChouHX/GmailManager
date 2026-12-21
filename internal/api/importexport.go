@@ -84,8 +84,12 @@ func (s *Server) exportSecret(a store.Account) string {
 	if pass, err := s.box.Decrypt(a.Password); err == nil && strings.TrimSpace(pass) != "" {
 		return pass
 	}
-	app, _ := s.box.Decrypt(a.AppPassword)
-	return app
+	if app, err := s.box.Decrypt(a.AppPassword); err == nil && strings.TrimSpace(app) != "" {
+		return app
+	}
+	// Outlook accounts that only carry a Graph token export it instead.
+	token, _ := s.box.Decrypt(a.GraphToken)
+	return token
 }
 
 func splitByProvider(accounts []store.Account) (gmail, other []store.Account) {
