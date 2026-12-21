@@ -742,20 +742,45 @@ func isUniqueErr(err error) bool {
 	return strings.Contains(msg, "unique constraint") || strings.Contains(msg, "constraint failed")
 }
 
-// ParseImportLine splits an import line into its credential fields.
-func ParseImportLine(line string) (fields []string, ok bool) {
+// detectDashSep finds the dash separator of a line. The longest run of two or
+// more dashes wins (ties go to the first one), so the classic `----` works as
+// well as the `---` / `--` variants users often type, while single dashes
+// inside an address (first-last@gmx.net) are never mistaken for a separator.
+func detectDashSep(line string) string {
+	best := ""
+	for i := 0; i < len(line); {
+		if line[i] != '-' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(line) && line[j] == '-' {
+			j++
+		}
+		if j-i >= 2 && j-i > len(best) {
+			best = line[i:j]
+		}
+		i = j
+	}
+	return best
+}
+
+// splitImportFields splits one import line into trimmed fields. The separator
+// is a run of dashes (`----` preferred, `---` / `--` accepted too) or, when the
+// line has no dash separator, a tab, pipe or comma.
+func splitImportFields(line string) ([]string, bool) {
 	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
 	if line == "" || strings.HasPrefix(line, "#") {
 		return nil, false
 	}
-	sep := "----"
-	if !strings.Contains(line, sep) {
+	sep := detectDashSep(line)
+	if sep == "" {
 		switch {
 		case strings.Contains(line, "\t"):
 			sep = "\t"
-		case strings.Count(line, "|") >= 3:
+		case strings.Contains(line, "|"):
 			sep = "|"
-		case strings.Count(line, ",") >= 3:
+		case strings.Contains(line, ","):
 			sep = ","
 		default:
 			return nil, false
@@ -764,6 +789,15 @@ func ParseImportLine(line string) (fields []string, ok bool) {
 	parts := strings.Split(line, sep)
 	for i := range parts {
 		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts, true
+}
+
+// ParseImportLine splits an import line into its credential fields.
+func ParseImportLine(line string) (fields []string, ok bool) {
+	parts, ok := splitImportFields(line)
+	if !ok {
+		return nil, false
 	}
 	for len(parts) < 4 {
 		parts = append(parts, "")
@@ -783,29 +817,9 @@ func FormatExportLine(email, password, totp, appPassword string) string {
 // non-Gmail providers (GMX / mail.com / WEB.DE). Extra trailing fields are
 // ignored; the first field must look like an address.
 func ParseSimpleLine(line string) (email, password string, ok bool) {
-	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
-	if line == "" || strings.HasPrefix(line, "#") {
+	parts, ok := splitImportFields(line)
+	if !ok || len(parts) < 2 {
 		return "", "", false
-	}
-	sep := "----"
-	if !strings.Contains(line, sep) {
-		switch {
-		case strings.Contains(line, "\t"):
-			sep = "\t"
-		case strings.Contains(line, "|"):
-			sep = "|"
-		case strings.Contains(line, ","):
-			sep = ","
-		default:
-			return "", "", false
-		}
-	}
-	parts := strings.Split(line, sep)
-	if len(parts) < 2 {
-		return "", "", false
-	}
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
 	}
 	if parts[0] == "" || !strings.Contains(parts[0], "@") {
 		return "", "", false

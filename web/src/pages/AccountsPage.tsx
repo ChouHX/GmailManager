@@ -1321,7 +1321,7 @@ function ImportDialog({
                 ? 'Gmail 使用应用专用密码取件；2FA 列可留空。'
                 : `${provider?.label} 使用账号密码取件，后台自动连接 ${provider?.host}。`}
             <br />
-            也支持 Tab / 竖线 / 逗号分隔；空行与 # 开头的行会被忽略。
+            分隔符支持 ---- / --- / -- 以及 Tab、竖线、逗号；空行与 # 开头的行会被忽略。
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">

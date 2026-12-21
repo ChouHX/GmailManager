@@ -726,3 +726,74 @@ func TestOutlookOAuthAccountViaAPI(t *testing.T) {
 		t.Fatalf("mask update wiped oauth pair: %d %s", code, body)
 	}
 }
+
+// TestImportDashSeparatorVariants covers lines typed with `---` / `--`
+// instead of the canonical four dashes.
+func TestImportDashSeparatorVariants(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	content := strings.Join([]string{
+		"zachary.sims8465@gmx.us---aF^VEqpLIdm@*E",
+		"other@gmx.net--anotherPass1",
+		"third@mail.com----thirdPass",
+	}, "\n")
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{"content": content})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created int `json:"created"`
+		Failed  int `json:"failed"`
+		Rows    []struct {
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+			Status   string `json:"status"`
+			Message  string `json:"message"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 3 || res.Failed != 0 {
+		t.Fatalf("import summary: %s", body)
+	}
+	for _, r := range res.Rows {
+		if r.Provider != "gmx" && r.Provider != "mailcom" {
+			t.Errorf("%s provider = %q", r.Email, r.Provider)
+		}
+	}
+
+	// The stored password must not keep the separator.
+	code, body = e.do(t, "GET", "/api/accounts/1/secret", nil)
+	if code != 200 {
+		t.Fatalf("secret: %d %s", code, body)
+	}
+	var sec struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	_ = json.Unmarshal(body, &sec)
+	if sec.Email != "zachary.sims8465@gmx.us" || sec.Password != "aF^VEqpLIdm@*E" {
+		t.Fatalf("unexpected stored credentials: %s", body)
+	}
+}
+
+// TestImportForcedProviderDashVariant checks the GMX tab with a three-dash row.
+func TestImportForcedProviderDashVariant(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{
+		"content": "zachary.sims8465@gmx.us---aF^VEqpLIdm@*E", "provider": "gmx",
+	})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created int `json:"created"`
+		Failed  int `json:"failed"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 1 || res.Failed != 0 {
+		t.Fatalf("three-dash row rejected in forced provider: %s", body)
+	}
+}
