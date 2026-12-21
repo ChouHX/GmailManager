@@ -604,3 +604,125 @@ func TestOutlookImportDetectsProvider(t *testing.T) {
 		t.Errorf("export = %s", body)
 	}
 }
+
+// TestOutlookOAuthCredentialFormat covers the Outlook row layout
+// 邮箱----密码----ClientID----RefreshToken on import/export and via the API.
+func TestOutlookOAuthCredentialFormat(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	content := strings.Join([]string{
+		"alice@outlook.com----accpass----client-aaa----refresh-aaa",
+		"bob@hotmail.com----accpass----client-bbb----refresh-bbb",
+		"plain@outlook.com----onlypass",
+	}, "\n")
+	code, body := e.do(t, "POST", "/api/accounts/import", map[string]any{"content": content})
+	if code != 200 {
+		t.Fatalf("import: %d %s", code, body)
+	}
+	var res struct {
+		Created int `json:"created"`
+		Failed  int `json:"failed"`
+		Rows    []struct {
+			Email    string `json:"email"`
+			Provider string `json:"provider"`
+			Status   string `json:"status"`
+			Message  string `json:"message"`
+		} `json:"rows"`
+	}
+	_ = json.Unmarshal(body, &res)
+	if res.Created != 3 || res.Failed != 0 {
+		t.Fatalf("import summary: %s", body)
+	}
+	for _, r := range res.Rows {
+		if r.Provider != "outlook" {
+			t.Errorf("%s provider = %q, want outlook", r.Email, r.Provider)
+		}
+	}
+
+	// List: the OAuth pair is masked, flags expose that it is configured.
+	code, body = e.do(t, "GET", "/api/accounts?page=1&pageSize=10&provider=outlook", nil)
+	if code != 200 {
+		t.Fatalf("list: %d %s", code, body)
+	}
+	if strings.Contains(string(body), "refresh-aaa") || strings.Contains(string(body), "client-aaa") {
+		t.Fatalf("credentials leaked in list: %s", body)
+	}
+	var page struct {
+		Items []struct {
+			Email         string `json:"email"`
+			GraphClientID string `json:"graphClientId"`
+			HasGraphToken bool   `json:"hasGraphToken"`
+			HasGraphRefr  bool   `json:"hasGraphRefreshToken"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(body, &page)
+	for _, it := range page.Items {
+		if it.Email == "alice@outlook.com" && (!it.HasGraphRefr || it.GraphClientID != mask) {
+			t.Fatalf("oauth pair should be flagged and masked: %+v", it)
+		}
+		if it.Email == "plain@outlook.com" && it.HasGraphRefr {
+			t.Fatalf("two-column account should not report OAuth: %+v", it)
+		}
+	}
+
+	// Export writes the four-column Outlook layout back.
+	code, body = e.do(t, "GET", "/api/accounts/export", nil)
+	if code != 200 {
+		t.Fatalf("export: %d %s", code, body)
+	}
+	text := string(body)
+	if !strings.Contains(text, "alice@outlook.com----accpass----client-aaa----refresh-aaa") {
+		t.Errorf("export missing oauth row:\n%s", text)
+	}
+	if !strings.Contains(text, "plain@outlook.com----onlypass") {
+		t.Errorf("export missing plain row:\n%s", text)
+	}
+	// Re-import of the export must round-trip.
+	code, body = e.do(t, "POST", "/api/accounts/import", map[string]any{"content": text, "overwrite": true})
+	_ = json.Unmarshal(body, &res)
+	if code != 200 || res.Failed != 0 || res.Created != 0 {
+		t.Fatalf("round-trip import: %d %s", code, body)
+	}
+}
+
+// TestOutlookOAuthAccountViaAPI checks create/update/masking of the OAuth pair.
+func TestOutlookOAuthAccountViaAPI(t *testing.T) {
+	e := newTestEnv(t)
+	e.login(t)
+
+	// Client ID without refresh token is not a usable credential.
+	code, body := e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "half@outlook.com", "provider": "outlook", "graphClientId": "client-only",
+	})
+	if code != 400 {
+		t.Fatalf("expected 400 for incomplete oauth pair: %d %s", code, body)
+	}
+
+	code, body = e.do(t, "POST", "/api/accounts", map[string]string{
+		"email": "oauth@outlook.com", "provider": "outlook",
+		"graphClientId": "client-xyz", "graphRefreshToken": "refresh-xyz",
+	})
+	if code != 201 {
+		t.Fatalf("create oauth account: %d %s", code, body)
+	}
+
+	code, body = e.do(t, "GET", "/api/accounts/1/secret", nil)
+	if code != 200 || !strings.Contains(string(body), "refresh-xyz") {
+		t.Fatalf("secret: %d %s", code, body)
+	}
+
+	// Masked update keeps both values.
+	code, body = e.do(t, "PUT", "/api/accounts/1", map[string]any{
+		"email": "oauth@outlook.com", "provider": "outlook",
+		"graphClientId": mask, "graphRefreshToken": mask,
+		"password": "", "totpSecret": "", "note": "", "imapHost": "", "imapPort": 0,
+	})
+	if code != 200 {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	code, body = e.do(t, "GET", "/api/accounts/1/secret", nil)
+	if code != 200 || !strings.Contains(string(body), "client-xyz") || !strings.Contains(string(body), "refresh-xyz") {
+		t.Fatalf("mask update wiped oauth pair: %d %s", code, body)
+	}
+}

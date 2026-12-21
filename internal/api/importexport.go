@@ -43,8 +43,9 @@ func (s *Server) exportAccounts(r *http.Request) ([]store.Account, error) {
 
 // handleExport writes the credentials of the selected accounts as text. The
 // format matches what the import expects for that provider: Gmail keeps the
-// four-column `邮箱----密码----2FA----应用密码` layout, the others use the
-// two-column `邮箱----密码` layout.
+// four-column `邮箱----密码----2FA----应用密码` layout, Outlook uses
+// `邮箱----密码----ClientID----RefreshToken` (or two columns without OAuth),
+// the others use the two-column `邮箱----密码` layout.
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	accounts, err := s.exportAccounts(r)
 	if err != nil {
@@ -57,6 +58,16 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	// keeps the four-column layout. Import auto-detects from the domain, so a
 	// mixed pool round-trips without any header line.
 	for _, a := range other {
+		if provider.Key(store.NormalizeProvider(a.Provider)) == provider.Outlook {
+			clientID, _ := s.box.Decrypt(a.GraphClientID)
+			refresh, _ := s.box.Decrypt(a.GraphRefreshToken)
+			if strings.TrimSpace(clientID) != "" && strings.TrimSpace(refresh) != "" {
+				password, _ := s.box.Decrypt(a.Password)
+				b.WriteString(strings.Join([]string{a.Email, password, clientID, refresh}, "----"))
+				b.WriteString("\n")
+				continue
+			}
+		}
 		b.WriteString(a.Email + "----" + s.exportSecret(a))
 		b.WriteString("\n")
 	}
@@ -130,6 +141,10 @@ type importCreds struct {
 	Password    string
 	TOTPSecret  string
 	AppPassword string
+	// GraphClientID / GraphRefreshToken are the fourth-column pair for Outlook
+	// rows (邮箱----密码----ClientID----RefreshToken).
+	GraphClientID     string
+	GraphRefreshToken string
 	// Provider is the forced provider (empty = detect).
 	Provider string
 
@@ -188,6 +203,14 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if acc.GraphClientID, err = s.box.Encrypt(strings.TrimSpace(creds.GraphClientID)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if acc.GraphRefreshToken, err = s.box.Encrypt(strings.TrimSpace(creds.GraphRefreshToken)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		inserted, err := s.store.Upsert(r.Context(), acc, req.Overwrite)
 		if err != nil {
 			failed++
@@ -240,7 +263,8 @@ func parseImportRow(line, forced string) (importCreds, string) {
 	fields, fullOK := store.ParseImportLine(line)
 	if forced != "" {
 		key := provider.Key(forced)
-		if key == provider.Gmail {
+		switch key {
+		case provider.Gmail:
 			if !fullOK {
 				return importCreds{}, "格式不正确，应为 邮箱----密码----2FA密钥----应用专用密码"
 			}
@@ -248,6 +272,18 @@ func parseImportRow(line, forced string) (importCreds, string) {
 				Email: fields[0], Password: fields[1], TOTPSecret: fields[2], AppPassword: fields[3],
 				Provider: forced,
 			}, ""
+		case provider.Outlook:
+			if fullOK {
+				return importCreds{
+					Email: fields[0], Password: fields[1],
+					GraphClientID: fields[2], GraphRefreshToken: fields[3],
+					Provider: forced,
+				}, ""
+			}
+			if !plainOK {
+				return importCreds{}, "格式不正确，应为 邮箱----密码----ClientID----RefreshToken"
+			}
+			return importCreds{Email: plain, Password: simplePass, Provider: forced}, ""
 		}
 		if !plainOK {
 			return importCreds{}, "格式不正确，应为 账号----密码"
@@ -265,8 +301,17 @@ func parseImportRow(line, forced string) (importCreds, string) {
 		detected = string(provider.Detect(fields[0]))
 	}
 	if detected != "" && detected != string(provider.Gmail) {
+		if detected == string(provider.Outlook) && fullOK {
+			// Outlook rows carry the OAuth pair in the last two columns:
+			// 邮箱----密码----ClientID----RefreshToken.
+			return importCreds{
+				Email: fields[0], Password: fields[1],
+				GraphClientID: fields[2], GraphRefreshToken: fields[3],
+				Provider: detected,
+			}, ""
+		}
 		if !plainOK {
-			return importCreds{}, "格式不正确，应为 账号----密码"
+			return importCreds{}, "格式不正确，应为 账号----密码 或 邮箱----密码----ClientID----RefreshToken"
 		}
 		return importCreds{Email: plain, Password: simplePass, Provider: detected}, ""
 	}
@@ -281,5 +326,5 @@ func parseImportRow(line, forced string) (importCreds, string) {
 		// lost, the UI flags the missing app password.
 		return importCreds{Email: plain, Password: simplePass, Provider: string(provider.Gmail)}, ""
 	}
-	return importCreds{}, "格式不正确，应为 账号----密码 或 邮箱----密码----2FA密钥----应用专用密码"
+	return importCreds{}, "格式不正确，应为 账号----密码 或 邮箱----密码----2FA密钥----应用专用密码（Outlook：邮箱----密码----ClientID----RefreshToken）"
 }

@@ -58,7 +58,20 @@ func New(cfg config.Config, st *store.Store, box *secret.Box, assets http.Handle
 		fetcher: imapx.New(imapx.Config{
 			Host: cfg.IMAPHost, Port: cfg.IMAPPort, Timeout: cfg.FetchTimeout,
 			Plaintext: cfg.PlaintextIMAP, ProxyURL: cfg.IMAPProxyURL,
-			GraphBaseURL: cfg.GraphBaseURL,
+			GraphBaseURL: cfg.GraphBaseURL, GraphTokenURL: cfg.GraphTokenURL,
+			GraphTenant: cfg.GraphTenant,
+			// Rotated refresh tokens (Microsoft may reissue them) are written
+			// back so the next run keeps working.
+			GraphOnRefresh: func(email, refreshToken string) {
+				enc, err := box.Encrypt(strings.TrimSpace(refreshToken))
+				if err != nil {
+					log.Printf("graph: cannot encrypt rotated refresh token for %s: %v", email, err)
+					return
+				}
+				if err := st.SetGraphRefreshToken(context.Background(), email, enc); err != nil {
+					log.Printf("graph: cannot persist rotated refresh token for %s: %v", email, err)
+				}
+			},
 		}),
 		sessions: newSessionManager(cfg.Secret, cfg.SessionTTL, cfg.CookieSecure),
 		assets:   assets,
@@ -235,29 +248,32 @@ func pathID(r *http.Request) (int64, error) {
 // accountDTO is the API representation of an account. Secrets are masked
 // unless reveal is explicitly requested.
 type accountDTO struct {
-	ID               int64  `json:"id"`
-	Email            string `json:"email"`
-	Provider         string `json:"provider"`
-	IMAPHost         string `json:"imapHost"`
-	IMAPPort         int    `json:"imapPort"`
-	Password         string `json:"password"`
-	TOTPSecret       string `json:"totpSecret"`
-	AppPassword      string `json:"appPassword"`
-	GraphToken       string `json:"graphToken"`
-	Note             string `json:"note"`
-	HasPassword      bool   `json:"hasPassword"`
-	HasTOTP          bool   `json:"hasTotp"`
-	HasAppPassword   bool   `json:"hasAppPassword"`
-	HasGraphToken    bool   `json:"hasGraphToken"`
-	LastFetchAt      int64  `json:"lastFetchAt"`
-	LastFetchStatus  string `json:"lastFetchStatus"`
-	LastFetchError   string `json:"lastFetchError"`
-	LastFetchSubject string `json:"lastFetchSubject"`
-	LastFetchFrom    string `json:"lastFetchFrom"`
-	LastFetchDate    int64  `json:"lastFetchDate"`
-	LastFetchSeen    bool   `json:"lastFetchSeen"`
-	CreatedAt        int64  `json:"createdAt"`
-	UpdatedAt        int64  `json:"updatedAt"`
+	ID                int64  `json:"id"`
+	Email             string `json:"email"`
+	Provider          string `json:"provider"`
+	IMAPHost          string `json:"imapHost"`
+	IMAPPort          int    `json:"imapPort"`
+	Password          string `json:"password"`
+	TOTPSecret        string `json:"totpSecret"`
+	AppPassword       string `json:"appPassword"`
+	GraphToken        string `json:"graphToken"`
+	GraphClientID     string `json:"graphClientId"`
+	GraphRefreshToken string `json:"graphRefreshToken"`
+	Note              string `json:"note"`
+	HasPassword       bool   `json:"hasPassword"`
+	HasTOTP           bool   `json:"hasTotp"`
+	HasAppPassword    bool   `json:"hasAppPassword"`
+	HasGraphToken     bool   `json:"hasGraphToken"`
+	HasGraphRefresh   bool   `json:"hasGraphRefreshToken"`
+	LastFetchAt       int64  `json:"lastFetchAt"`
+	LastFetchStatus   string `json:"lastFetchStatus"`
+	LastFetchError    string `json:"lastFetchError"`
+	LastFetchSubject  string `json:"lastFetchSubject"`
+	LastFetchFrom     string `json:"lastFetchFrom"`
+	LastFetchDate     int64  `json:"lastFetchDate"`
+	LastFetchSeen     bool   `json:"lastFetchSeen"`
+	CreatedAt         int64  `json:"createdAt"`
+	UpdatedAt         int64  `json:"updatedAt"`
 }
 
 const mask = "••••••••"
@@ -274,6 +290,7 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		HasTOTP:          a.TOTPSecret != "",
 		HasAppPassword:   a.AppPassword != "",
 		HasGraphToken:    a.GraphToken != "",
+		HasGraphRefresh:  a.GraphClientID != "" && a.GraphRefreshToken != "",
 		LastFetchAt:      a.LastFetchAt,
 		LastFetchStatus:  a.LastFetchStatus,
 		LastFetchError:   a.LastFetchError,
@@ -289,6 +306,8 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		dto.TOTPSecret, _ = s.box.Decrypt(a.TOTPSecret)
 		dto.AppPassword, _ = s.box.Decrypt(a.AppPassword)
 		dto.GraphToken, _ = s.box.Decrypt(a.GraphToken)
+		dto.GraphClientID, _ = s.box.Decrypt(a.GraphClientID)
+		dto.GraphRefreshToken, _ = s.box.Decrypt(a.GraphRefreshToken)
 	} else {
 		if dto.HasPassword {
 			dto.Password = mask
@@ -301,6 +320,12 @@ func (s *Server) toDTO(a store.Account, reveal bool) accountDTO {
 		}
 		if dto.HasGraphToken {
 			dto.GraphToken = mask
+		}
+		if a.GraphClientID != "" {
+			dto.GraphClientID = mask
+		}
+		if a.GraphRefreshToken != "" {
+			dto.GraphRefreshToken = mask
 		}
 	}
 	return dto
@@ -424,15 +449,17 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 type accountReq struct {
-	Email       string `json:"email"`
-	Provider    string `json:"provider"`
-	Password    string `json:"password"`
-	TOTPSecret  string `json:"totpSecret"`
-	AppPassword string `json:"appPassword"`
-	GraphToken  string `json:"graphToken"`
-	Note        string `json:"note"`
-	IMAPHost    string `json:"imapHost"`
-	IMAPPort    int    `json:"imapPort"`
+	Email             string `json:"email"`
+	Provider          string `json:"provider"`
+	Password          string `json:"password"`
+	TOTPSecret        string `json:"totpSecret"`
+	AppPassword       string `json:"appPassword"`
+	GraphToken        string `json:"graphToken"`
+	GraphClientID     string `json:"graphClientId"`
+	GraphRefreshToken string `json:"graphRefreshToken"`
+	Note              string `json:"note"`
+	IMAPHost          string `json:"imapHost"`
+	IMAPPort          int    `json:"imapPort"`
 }
 
 func validEmail(e string) bool {
@@ -508,8 +535,9 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key != provider.Gmail && strings.TrimSpace(req.Password) == "" &&
-		strings.TrimSpace(req.AppPassword) == "" && strings.TrimSpace(req.GraphToken) == "" {
-		writeErr(w, http.StatusBadRequest, "请填写账号密码或 Graph 访问令牌")
+		strings.TrimSpace(req.AppPassword) == "" && strings.TrimSpace(req.GraphToken) == "" &&
+		(strings.TrimSpace(req.GraphClientID) == "" || strings.TrimSpace(req.GraphRefreshToken) == "") {
+		writeErr(w, http.StatusBadRequest, "请填写账号密码，或 Graph Client ID + Refresh Token")
 		return
 	}
 	acc := store.Account{
@@ -530,6 +558,14 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if acc.GraphToken, err = s.box.Encrypt(strings.TrimSpace(req.GraphToken)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if acc.GraphClientID, err = s.box.Encrypt(strings.TrimSpace(req.GraphClientID)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if acc.GraphRefreshToken, err = s.box.Encrypt(strings.TrimSpace(req.GraphRefreshToken)); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -587,6 +623,8 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	acc.TOTPSecret = existing.TOTPSecret
 	acc.AppPassword = existing.AppPassword
 	acc.GraphToken = existing.GraphToken
+	acc.GraphClientID = existing.GraphClientID
+	acc.GraphRefreshToken = existing.GraphRefreshToken
 
 	if req.Password != "" && req.Password != mask {
 		if acc.Password, err = s.box.Encrypt(strings.TrimSpace(req.Password)); err != nil {
@@ -617,6 +655,22 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		acc.GraphToken = enc
+	}
+	if req.GraphClientID != "" && req.GraphClientID != mask {
+		enc, err := s.box.Encrypt(strings.TrimSpace(req.GraphClientID))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		acc.GraphClientID = enc
+	}
+	if req.GraphRefreshToken != "" && req.GraphRefreshToken != mask {
+		enc, err := s.box.Encrypt(strings.TrimSpace(req.GraphRefreshToken))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		acc.GraphRefreshToken = enc
 	}
 
 	if err := s.store.Update(r.Context(), acc); errors.Is(err, store.ErrDuplicate) {
@@ -759,21 +813,28 @@ func (s *Server) handleSecret(w http.ResponseWriter, r *http.Request) {
 	password, _ := s.box.Decrypt(acc.Password)
 	appPassword, _ := s.box.Decrypt(acc.AppPassword)
 	graphToken, _ := s.box.Decrypt(acc.GraphToken)
+	graphClientID, _ := s.box.Decrypt(acc.GraphClientID)
+	graphRefresh, _ := s.box.Decrypt(acc.GraphRefreshToken)
 	primary := password
 	if store.NormalizeProvider(acc.Provider) == string(provider.Gmail) || primary == "" {
 		primary = appPassword
+	}
+	if primary == "" {
+		primary = graphRefresh
 	}
 	if primary == "" {
 		primary = graphToken
 	}
 	log.Printf("secret revealed for account %d (%s)", acc.ID, acc.Email)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"email":       acc.Email,
-		"provider":    store.NormalizeProvider(acc.Provider),
-		"password":    password,
-		"appPassword": appPassword,
-		"graphToken":  graphToken,
-		"primary":     primary,
+		"email":             acc.Email,
+		"provider":          store.NormalizeProvider(acc.Provider),
+		"password":          password,
+		"appPassword":       appPassword,
+		"graphToken":        graphToken,
+		"graphClientId":     graphClientID,
+		"graphRefreshToken": graphRefresh,
+		"primary":           primary,
 	})
 }
 

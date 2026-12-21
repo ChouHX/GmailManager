@@ -27,14 +27,17 @@
 - **Gmail / Outlook / GMX / mail.com / WEB.DE 五个标签页**，每个标签是独立号池，标签上显示账号数量；搜索、分页、批量操作、清空号池都只作用于当前标签
 - 导入格式：
   - Gmail：`邮箱----密码----2FA密钥----应用专用密码`
-  - Outlook 支持两种取件方式：**IMAP**（`outlook.office365.com`，用账号密码 / 应用密码）或 **Microsoft Graph**（在账号编辑框里填写 Graph 访问令牌，勾选即走 Graph，覆盖收件箱 / Junk Email 垃圾箱 / Deleted Items 已删除）
+  - Outlook 支持两种取件方式：
+    - **IMAP**：`outlook.office365.com`，用账号密码 / 应用密码
+    - **Microsoft Graph**：推荐填 **Client ID + Refresh Token**（OAuth 刷新流程，访问令牌过期自动续期，并把 Microsoft 轮换后的新 Refresh Token 写回数据库）；也可只填静态 Access Token
+    - 导入格式：`邮箱----密码----ClientID----RefreshToken`（也兼容两列 `邮箱----密码` 走 IMAP）；取件覆盖收件箱 / Junk Email 垃圾箱 / Deleted Items 已删除
   - GMX / mail.com / WEB.DE：`账号----密码`
   - 也支持「自动识别服务商」开关：按邮箱域名把每行归入对应标签（gmx.com/.us/.de… → GMX，@mail.com → Mail.com，@web.de → WEB.DE，其余 → Gmail）
   - 兼容 `----`、Tab、`|`、`,` 分隔；忽略空行与 `#` 注释行
   - 导入支持「覆盖已存在账号」，逐行返回新增 / 更新 / 跳过 / 失败明细
   - 导入时可填 **统一备注**，整批账号写入同一条备注（便于标记批次 / 客户）
 - 每个账号可单独指定 IMAP 服务器与端口（留空则用服务商默认地址）
-- Outlook 账号可在编辑对话框填写「Microsoft Graph 访问令牌」（AES-256-GCM 加密存储，列表脱敏，接口不回传明文）；留空时按 IMAP 账号密码取件
+- Outlook 账号可在编辑对话框填写 Graph 的 Client ID / Refresh Token / Access Token（三者均 AES-256-GCM 加密存储，列表脱敏，接口不回传明文）；留空时按 IMAP 账号密码取件
 - Gmail 用应用专用密码登录 IMAP，GMX / mail.com / WEB.DE 用账号密码登录；取件密码列按服务商显示对应的那一列
 - 增删改查、按邮箱或备注搜索、分页（每页可选 10 / 20 / 50 / 100 条，选择会记住）、批量选择与批量删除
 - **批量备注**：勾选账号后统一写备注，或直接给当前服务商标签下全部账号打备注；留空即清空备注（上限 500 字）
@@ -163,6 +166,8 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 | `GM_IMAP_PORT` | `993` | IMAP TLS 端口 |
 | `GM_IMAP_PROXY` | 空 | IMAP/Graph 走代理，如 `socks5://127.0.0.1:10808`；GMX/mail.com 在国内常需代理 |
 | `GM_GRAPH_BASE_URL` | 空（默认 graph.microsoft.com/v1.0） | Microsoft Graph 端点，一般无需设置 |
+| `GM_GRAPH_TOKEN_URL` | 空（默认 login.microsoftonline.com） | Microsoft 身份令牌端点，带路径时按原样使用 |
+| `GM_GRAPH_TENANT` | `common` | Microsoft 身份租户；个人 outlook.com 账号用 `common` |
 | `GM_FETCH_CONCURRENCY` | `6` | 服务端并发取件上限 |
 | `GM_FETCH_TIMEOUT_SECONDS` | `60` | 单账号取件超时 |
 | `GM_FETCH_LIMIT` | `10` | 单账号默认取件数量 |
@@ -173,7 +178,7 @@ cd web && npm run build && cd .. && go build -o gmailmanager .
 ## 技术要点
 
 - **多服务商**：`internal/provider` 集中定义各服务商的 IMAP 地址、登录凭据与文件夹名；GMX 按域名在 `imap.gmx.net`（.de/.net/.at）与 `imap.gmx.com`（.com/.us）之间自动选择并可回退；Outlook 使用 `outlook.office365.com`，垃圾箱/已删除对应 `Junk Email` / `Deleted Items`。
-- **Microsoft Graph 取件**：`internal/imapx/graph.go` 实现 Graph v1.0 取件（`/me/mailFolders/{inbox|junkemail|deleteditems}/messages`、`/me/messages/{id}` 正文与附件、`/me` 校验），与 IMAP 共用同一套 `Summary/Detail` 结构；带 Graph 令牌的 Outlook 账号自动走 Graph，否则走 IMAP。
+- **Microsoft Graph 取件**：`internal/imapx/graph.go` 实现 Graph v1.0 取件（`/me/mailFolders/{inbox|junkemail|deleteditems}/messages`、`/me/messages/{id}` 正文与附件、`/me` 校验），并实现 OAuth2 刷新令牌流程（`/{tenant}/oauth2/v2.0/token`，`grant_type=refresh_token`，访问令牌按有效期缓存、401 自动刷新一次、轮换后的 refresh token 通过回调写回数据库）。与 IMAP 共用同一套 `Summary/Detail` 结构；有 Graph 凭据的 Outlook 账号自动走 Graph，否则走 IMAP。
 - **取件**：`github.com/emersion/go-imap` 直连各服务商 IMAP（TLS），登录后优先用 `\Junk` / `\Trash` 特殊用途标记定位垃圾箱与已删除目录，没有标记时按各服务商的文件夹名（Spam / Spamverdacht / Trash / Gelöscht / Papierkorb…）匹配，三个目录合并后按时间倒序截取。
 - **验证码提取**：列表与正文都会扫描 6 位数字，带「验证码 / code / verification / OTP」等关键词附近的优先，过滤 000000 这类重复数字，前端可一键复制。
 - **IMAP 代理**：`GM_IMAP_PROXY` 支持 SOCKS5 / HTTP 代理（`golang.org/x/net/proxy`），适合 GMX / mail.com 需要代理的网络环境。

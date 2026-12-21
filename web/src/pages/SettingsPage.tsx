@@ -29,6 +29,8 @@ const ENV_ROWS: [string, string, string][] = [
   ['GM_IMAP_PORT', '993', 'IMAP TLS 端口'],
   ['GM_IMAP_PROXY', '（空）', 'IMAP/Graph 走代理：socks5://127.0.0.1:10808'],
   ['GM_GRAPH_BASE_URL', 'graph.microsoft.com/v1.0', 'Microsoft Graph 端点（测试用可覆盖）'],
+  ['GM_GRAPH_TENANT', 'common', 'Microsoft 身份租户，个人号用 common'],
+  ['GM_GRAPH_TOKEN_URL', 'login.microsoftonline.com', 'OAuth 令牌端点（测试用可覆盖）'],
   ['GM_FETCH_CONCURRENCY', '6', '服务端并发取件数'],
   ['GM_FETCH_TIMEOUT_SECONDS', '60', '单账号取件超时'],
   ['GM_FETCH_LIMIT', '10', '单账号默认取件数量上限'],
@@ -110,8 +112,9 @@ export function SettingsPage() {
             GM_SECRET，未设置时自动生成并保存在数据目录的 secret.key，请随数据库一同备份。
           </Note>
           <Note icon={<KeyRound className="size-3" />} title="按服务商取件">
-            Gmail 使用 16 位应用专用密码（需先开启两步验证）；Outlook 可用 IMAP 账号密码/应用密码，或在账号上填写
-            Microsoft Graph 访问令牌走 Graph 取件；GMX / mail.com / WEB.DE 使用账号密码。
+            Gmail 使用 16 位应用专用密码（需先开启两步验证）；Outlook 可用 IMAP 账号密码/应用密码，
+            或填写 Microsoft Graph Client ID + Refresh Token（自动刷新访问令牌）走 Graph 取件；
+            GMX / mail.com / WEB.DE 使用账号密码。
             账号管理页按服务商分标签，导入格式分别为
             <code className="mx-1 font-mono text-[10.5px]">邮箱----密码----2FA----应用密码</code>
             与 <code className="mx-1 font-mono text-[10.5px]">邮箱----密码</code>。
@@ -137,8 +140,11 @@ export function SettingsPage() {
 {`# Gmail（应用专用密码）
 alice@gmail.com----MyPass123!----JBSWY3DPEHPK3PXP----abcd efgh ijkl mnop
 
-# Outlook（IMAP 账号密码，或改用 Graph 访问令牌）
+# Outlook（IMAP 账号密码）
 someone@outlook.com----accountpass
+
+# Outlook（Graph OAuth：账号----密码----ClientID----RefreshToken）
+oauth@outlook.com----accountpass----00000000-0000-0000-0000-000000000000----M.R3_BAY.xxxxx
 
 # GMX / mail.com / WEB.DE（账号密码）
 someone@gmx.net----accountpass

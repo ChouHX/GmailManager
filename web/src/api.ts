@@ -21,13 +21,16 @@ export interface Account {
   password: string
   totpSecret: string
   appPassword: string
-  /** Microsoft Graph access token (Outlook only). */
+  /** Microsoft Graph credentials (Outlook only). */
   graphToken: string
+  graphClientId: string
+  graphRefreshToken: string
   note: string
   hasPassword: boolean
   hasTotp: boolean
   hasAppPassword: boolean
   hasGraphToken: boolean
+  hasGraphRefreshToken: boolean
   lastFetchAt: number
   lastFetchStatus: '' | 'ok' | 'error'
   lastFetchError: string
@@ -60,8 +63,10 @@ export interface AccountInput {
   password: string
   totpSecret: string
   appPassword: string
-  /** Microsoft Graph access token for Outlook accounts (optional). */
+  /** Microsoft Graph credentials for Outlook accounts (optional). */
   graphToken?: string
+  graphClientId?: string
+  graphRefreshToken?: string
   note: string
   imapHost?: string
   imapPort?: number

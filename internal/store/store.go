@@ -30,9 +30,13 @@ type Account struct {
 	TOTPSecret  string `json:"totpSecret"`
 	AppPassword string `json:"appPassword"`
 	Note        string `json:"note"`
-	// GraphToken is the Microsoft Graph access token for Outlook accounts.
-	// When set, fetching uses Graph instead of IMAP. Encrypted at rest.
-	GraphToken string `json:"graphToken"`
+	// GraphToken is a static Microsoft Graph access token for Outlook accounts.
+	// GraphClientID + GraphRefreshToken enable the OAuth refresh flow, which is
+	// the preferred way (the access token is then fetched on demand).
+	// All three are encrypted at rest.
+	GraphToken        string `json:"graphToken"`
+	GraphClientID     string `json:"graphClientId"`
+	GraphRefreshToken string `json:"graphRefreshToken"`
 	// IMAPHost / IMAPPort override the provider defaults when set.
 	IMAPHost string `json:"imapHost"`
 	IMAPPort int    `json:"imapPort"`
@@ -104,6 +108,8 @@ CREATE TABLE IF NOT EXISTS accounts (
 	totp_enc TEXT NOT NULL DEFAULT '',
 	app_password_enc TEXT NOT NULL DEFAULT '',
 	graph_token_enc TEXT NOT NULL DEFAULT '',
+	graph_client_id_enc TEXT NOT NULL DEFAULT '',
+	graph_refresh_enc TEXT NOT NULL DEFAULT '',
 	note TEXT NOT NULL DEFAULT '',
 	imap_host TEXT NOT NULL DEFAULT '',
 	imap_port INTEGER NOT NULL DEFAULT 0,
@@ -167,6 +173,8 @@ CREATE INDEX IF NOT EXISTS idx_watches_enabled ON watches(enabled);
 		{"accounts", "imap_host", "TEXT NOT NULL DEFAULT ''"},
 		{"accounts", "imap_port", "INTEGER NOT NULL DEFAULT 0"},
 		{"accounts", "graph_token_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"accounts", "graph_client_id_enc", "TEXT NOT NULL DEFAULT ''"},
+		{"accounts", "graph_refresh_enc", "TEXT NOT NULL DEFAULT ''"},
 		{"watches", "provider", "TEXT NOT NULL DEFAULT ''"},
 	}
 	providerAdded := false
@@ -266,7 +274,7 @@ func (s *Store) addColumnIfMissing(table, column, definition string) (bool, erro
 	return true, nil
 }
 
-const accountColumns = `id, email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc, note, imap_host, imap_port,
+const accountColumns = `id, email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc, graph_client_id_enc, graph_refresh_enc, note, imap_host, imap_port,
 	last_fetch_at, last_fetch_status, last_fetch_error, last_fetch_subject, last_fetch_from, last_fetch_date, last_fetch_seen,
 	created_at, updated_at`
 
@@ -276,7 +284,8 @@ type scanner interface {
 
 func scanAccount(row scanner) (Account, error) {
 	var a Account
-	err := row.Scan(&a.ID, &a.Email, &a.Provider, &a.Password, &a.TOTPSecret, &a.AppPassword, &a.GraphToken, &a.Note, &a.IMAPHost, &a.IMAPPort,
+	err := row.Scan(&a.ID, &a.Email, &a.Provider, &a.Password, &a.TOTPSecret, &a.AppPassword, &a.GraphToken,
+		&a.GraphClientID, &a.GraphRefreshToken, &a.Note, &a.IMAPHost, &a.IMAPPort,
 		&a.LastFetchAt, &a.LastFetchStatus, &a.LastFetchError, &a.LastFetchSubject, &a.LastFetchFrom, &a.LastFetchDate, &a.LastFetchSeen,
 		&a.CreatedAt, &a.UpdatedAt)
 	if a.Provider == "" {
@@ -418,10 +427,11 @@ func (s *Store) GetMany(ctx context.Context, ids []int64) ([]Account, error) {
 func (s *Store) Create(ctx context.Context, a Account) (int64, error) {
 	now := time.Now().Unix()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc, note, imap_host, imap_port, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc,
+			graph_client_id_enc, graph_refresh_enc, note, imap_host, imap_port, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.GraphToken,
-		a.Note, a.IMAPHost, a.IMAPPort, now, now)
+		a.GraphClientID, a.GraphRefreshToken, a.Note, a.IMAPHost, a.IMAPPort, now, now)
 	if err != nil {
 		if isUniqueErr(err) {
 			return 0, ErrDuplicate
@@ -435,10 +445,11 @@ func (s *Store) Create(ctx context.Context, a Account) (int64, error) {
 func (s *Store) Update(ctx context.Context, a Account) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE accounts SET email = ?, provider = ?, password_enc = ?, totp_enc = ?, app_password_enc = ?,
-		 graph_token_enc = ?, note = ?, imap_host = ?, imap_port = ?, updated_at = ?
+		 graph_token_enc = ?, graph_client_id_enc = ?, graph_refresh_enc = ?, note = ?, imap_host = ?, imap_port = ?,
+		 updated_at = ?
 		 WHERE id = ?`,
 		normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.GraphToken,
-		a.Note, a.IMAPHost, a.IMAPPort, time.Now().Unix(), a.ID)
+		a.GraphClientID, a.GraphRefreshToken, a.Note, a.IMAPHost, a.IMAPPort, time.Now().Unix(), a.ID)
 	if err != nil {
 		if isUniqueErr(err) {
 			return ErrDuplicate
@@ -450,6 +461,14 @@ func (s *Store) Update(ctx context.Context, a Account) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetGraphRefreshToken stores a rotated OAuth refresh token for one mailbox.
+func (s *Store) SetGraphRefreshToken(ctx context.Context, email, encryptedToken string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE accounts SET graph_refresh_enc = ?, updated_at = ? WHERE email = ?`,
+		encryptedToken, time.Now().Unix(), normalizeEmail(email))
+	return err
 }
 
 // SetNotes writes the same note to many accounts. An empty note clears it.
@@ -582,10 +601,11 @@ func (s *Store) Upsert(ctx context.Context, a Account, overwrite bool) (bool, er
 	}
 	if errors.Is(err, ErrNotFound) {
 		if _, err := s.db.ExecContext(ctx,
-			`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc, note, imap_host, imap_port, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			`INSERT INTO accounts (email, provider, password_enc, totp_enc, app_password_enc, graph_token_enc,
+				graph_client_id_enc, graph_refresh_enc, note, imap_host, imap_port, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			normalizeEmail(a.Email), NormalizeProvider(a.Provider), a.Password, a.TOTPSecret, a.AppPassword, a.GraphToken,
-			a.Note, a.IMAPHost, a.IMAPPort, now, now); err != nil {
+			a.GraphClientID, a.GraphRefreshToken, a.Note, a.IMAPHost, a.IMAPPort, now, now); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -595,10 +615,11 @@ func (s *Store) Upsert(ctx context.Context, a Account, overwrite bool) (bool, er
 	}
 	_, err = s.db.ExecContext(ctx,
 		`UPDATE accounts SET provider = ?, password_enc = ?, totp_enc = ?, app_password_enc = ?, graph_token_enc = ?,
-		 note = ?, imap_host = ?, imap_port = ?, updated_at = ?
+		 graph_client_id_enc = ?, graph_refresh_enc = ?, note = ?, imap_host = ?, imap_port = ?, updated_at = ?
 		 WHERE id = ?`,
 		NormalizeProvider(coalesceProvider(a.Provider, existing.Provider)), a.Password, a.TOTPSecret, a.AppPassword,
-		coalesce(a.GraphToken, existing.GraphToken), coalesce(a.Note, existing.Note),
+		coalesce(a.GraphToken, existing.GraphToken), coalesce(a.GraphClientID, existing.GraphClientID),
+		coalesce(a.GraphRefreshToken, existing.GraphRefreshToken), coalesce(a.Note, existing.Note),
 		coalesce(a.IMAPHost, existing.IMAPHost), a.IMAPPort, now, existing.ID)
 	return false, err
 }

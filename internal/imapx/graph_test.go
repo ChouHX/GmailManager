@@ -284,3 +284,123 @@ func TestGraphMessagePlainTextBody(t *testing.T) {
 		t.Fatalf("plain text body wrong: text=%q html=%q", detail.Text, detail.HTML)
 	}
 }
+
+// fakeTokenEndpoint serves the Microsoft identity token endpoint and counts
+// how often it is called.
+func fakeTokenEndpoint(t *testing.T, calls *int, rotated string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		*calls++
+		if r.Form.Get("grant_type") != "refresh_token" || r.Form.Get("client_id") == "" ||
+			r.Form.Get("refresh_token") == "" {
+			http.Error(w, `{"error":"invalid_request","error_description":"missing fields"}`, http.StatusBadRequest)
+			return
+		}
+		if r.Form.Get("refresh_token") == "revoked" {
+			http.Error(w, `{"error":"invalid_grant","error_description":"token expired"}`, http.StatusBadRequest)
+			return
+		}
+		resp := map[string]any{
+			"access_token":  "good-token",
+			"refresh_token": rotated,
+			"expires_in":    3600,
+			"token_type":    "Bearer",
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGraphRefreshFlowWithClientIDAndRefreshToken(t *testing.T) {
+	graph := fakeGraph(t)
+	calls := 0
+	tokenSrv := fakeTokenEndpoint(t, &calls, "")
+	f := New(Config{Timeout: 5 * time.Second, GraphBaseURL: graph.URL, GraphTokenURL: tokenSrv.URL})
+
+	cred := Credentials{
+		Email: "user@outlook.com", Provider: provider.Outlook,
+		GraphClientID: "client-1", GraphRefreshToken: "refresh-1",
+	}
+	res, err := f.Latest(context.Background(), cred, 10, FolderAuto)
+	if err != nil {
+		t.Fatalf("latest: %v", err)
+	}
+	if !res.OK || len(res.Messages) != 4 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if calls != 1 {
+		t.Fatalf("token endpoint should be called once, got %d", calls)
+	}
+
+	// The access token is cached: a second call must not hit the token endpoint.
+	if _, err := f.Latest(context.Background(), cred, 10, FolderInbox); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("access token should be cached, token endpoint calls = %d", calls)
+	}
+
+	// A revoked refresh token surfaces a readable error.
+	bad := cred
+	bad.GraphRefreshToken = "revoked"
+	if err := f.Verify(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "令牌刷新失败") {
+		t.Fatalf("expected refresh error, got %v", err)
+	}
+}
+
+func TestGraphRefreshRotationIsPersisted(t *testing.T) {
+	graph := fakeGraph(t)
+	calls := 0
+	tokenSrv := fakeTokenEndpoint(t, &calls, "refresh-rotated")
+	var gotEmail, gotToken string
+	f := New(Config{
+		Timeout: 5 * time.Second, GraphBaseURL: graph.URL, GraphTokenURL: tokenSrv.URL,
+		GraphOnRefresh: func(email, token string) { gotEmail, gotToken = email, token },
+	})
+	cred := Credentials{
+		Email: "user@outlook.com", Provider: provider.Outlook,
+		GraphClientID: "client-1", GraphRefreshToken: "refresh-1",
+	}
+	if _, err := f.Latest(context.Background(), cred, 5, FolderInbox); err != nil {
+		t.Fatal(err)
+	}
+	if gotEmail != "user@outlook.com" || gotToken != "refresh-rotated" {
+		t.Fatalf("rotated refresh token not reported: %q %q", gotEmail, gotToken)
+	}
+}
+
+func TestGraphStaticTokenStillWorks(t *testing.T) {
+	graph := fakeGraph(t)
+	calls := 0
+	tokenSrv := fakeTokenEndpoint(t, &calls, "")
+	f := New(Config{Timeout: 5 * time.Second, GraphBaseURL: graph.URL, GraphTokenURL: tokenSrv.URL})
+	cred := Credentials{Email: "user@outlook.com", Provider: provider.Outlook, GraphToken: "good-token"}
+	if _, err := f.Latest(context.Background(), cred, 5, FolderInbox); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("static token must not touch the token endpoint, got %d calls", calls)
+	}
+}
+
+func TestGraphTokenEndpointDefaults(t *testing.T) {
+	f := New(Config{})
+	if got := f.graphTokenURL(); !strings.HasPrefix(got, "https://login.microsoftonline.com/") ||
+		!strings.HasSuffix(got, "/oauth2/v2.0/token") || !strings.Contains(got, "/common/") {
+		t.Fatalf("default token url = %q", got)
+	}
+	f2 := New(Config{GraphTenant: "consumers"})
+	if got := f2.graphTokenURL(); !strings.Contains(got, "/consumers/oauth2/v2.0/token") {
+		t.Fatalf("tenant token url = %q", got)
+	}
+	f3 := New(Config{GraphTokenURL: "https://example.test/custom/token"})
+	if got := f3.graphTokenURL(); got != "https://example.test/custom/token" {
+		t.Fatalf("override token url = %q", got)
+	}
+}

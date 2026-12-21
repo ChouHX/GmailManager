@@ -942,6 +942,7 @@ function IconAction({
 /** The credential a provider actually uses for IMAP/Graph authentication. */
 function primarySecret(row: Account): string {
   if (row.provider === 'gmail') return row.appPassword
+  if (row.provider === 'outlook' && row.hasGraphRefreshToken) return row.graphRefreshToken
   if (row.provider === 'outlook' && row.hasGraphToken && !row.hasPassword) return row.graphToken
   return row.password
 }
@@ -1307,8 +1308,10 @@ function ImportDialog({
               {isGmail && !autoDetect
                 ? '邮箱----密码----2FA密钥----应用专用密码'
                 : autoDetect
-                  ? '邮箱----密码 或 邮箱----密码----2FA密钥----应用密码'
-                  : '邮箱----密码'}
+                  ? '邮箱----密码 或 邮箱----密码----2FA密钥----应用密码（Outlook：邮箱----密码----ClientID----RefreshToken）'
+                  : provider?.key === 'outlook'
+                    ? '邮箱----密码----ClientID----RefreshToken'
+                    : '邮箱----密码'}
             </code>
             <br />
             {autoDetect

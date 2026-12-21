@@ -1,7 +1,7 @@
 // Package mailauth turns a stored account into IMAP credentials for the right
 // provider: Gmail authenticates with its app password, GMX / mail.com /
-// WEB.DE with the account password, Outlook can additionally use a Microsoft
-// Graph access token (GraphToken) instead of IMAP.
+// WEB.DE with the account password, Outlook can additionally use Microsoft
+// Graph (OAuth client id + refresh token, or a static access token).
 package mailauth
 
 import (
@@ -28,15 +28,26 @@ func Resolve(box *secret.Box, a store.Account) (imapx.Credentials, error) {
 		Host:     a.IMAPHost,
 		Port:     a.IMAPPort,
 	}
-	// Outlook with a Graph access token: fetch through Microsoft Graph, no
-	// IMAP password needed.
+	// Outlook with Graph credentials: fetch through Microsoft Graph, no IMAP
+	// password needed. A client id + refresh token pair is preferred because
+	// the access token is then refreshed automatically.
 	if key == provider.Outlook {
 		token, err := box.Decrypt(a.GraphToken)
 		if err != nil {
 			return imapx.Credentials{}, err
 		}
-		if strings.TrimSpace(token) != "" {
-			cred.GraphToken = strings.TrimSpace(token)
+		clientID, err := box.Decrypt(a.GraphClientID)
+		if err != nil {
+			return imapx.Credentials{}, err
+		}
+		refresh, err := box.Decrypt(a.GraphRefreshToken)
+		if err != nil {
+			return imapx.Credentials{}, err
+		}
+		cred.GraphToken = strings.TrimSpace(token)
+		cred.GraphClientID = strings.TrimSpace(clientID)
+		cred.GraphRefreshToken = strings.TrimSpace(refresh)
+		if cred.HasGraph() {
 			return cred, nil
 		}
 	}
@@ -77,7 +88,13 @@ func IsGmail(a store.Account) bool { return Key(a) == provider.Gmail }
 
 // HasGraphToken reports whether the account should be fetched over Graph.
 func HasGraphToken(a store.Account) bool {
-	return Key(a) == provider.Outlook && strings.TrimSpace(a.GraphToken) != ""
+	if Key(a) != provider.Outlook {
+		return false
+	}
+	if strings.TrimSpace(a.GraphToken) != "" {
+		return true
+	}
+	return strings.TrimSpace(a.GraphClientID) != "" && strings.TrimSpace(a.GraphRefreshToken) != ""
 }
 
 // MissingSecretMessage explains what is missing for an account.

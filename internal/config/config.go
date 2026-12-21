@@ -25,6 +25,9 @@ type Config struct {
 	IMAPProxyURL string
 	// GraphBaseURL overrides the Microsoft Graph endpoint (default v1.0).
 	GraphBaseURL string
+	// GraphTokenURL / GraphTenant override the Microsoft identity token endpoint.
+	GraphTokenURL string
+	GraphTenant   string
 	// PlaintextIMAP disables TLS for IMAP. Only for local tests.
 	PlaintextIMAP    bool
 	FetchConcurrency int
@@ -79,6 +82,8 @@ func Load() Config {
 		IMAPPort:         envInt("GM_IMAP_PORT", 993),
 		IMAPProxyURL:     env("GM_IMAP_PROXY", ""),
 		GraphBaseURL:     env("GM_GRAPH_BASE_URL", ""),
+		GraphTokenURL:    env("GM_GRAPH_TOKEN_URL", ""),
+		GraphTenant:      env("GM_GRAPH_TENANT", "common"),
 		PlaintextIMAP:    envBool("GM_IMAP_PLAINTEXT", false),
 		FetchConcurrency: envInt("GM_FETCH_CONCURRENCY", 6),
 		FetchTimeout:     time.Duration(envInt("GM_FETCH_TIMEOUT_SECONDS", 60)) * time.Second,

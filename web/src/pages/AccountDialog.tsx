@@ -22,6 +22,8 @@ const EMPTY: AccountInput = {
   totpSecret: '',
   appPassword: '',
   graphToken: '',
+  graphClientId: '',
+  graphRefreshToken: '',
   note: '',
   imapHost: '',
   imapPort: 0,
@@ -48,7 +50,14 @@ interface AccountDialogProps {
 export function AccountDialog({ open, account, provider, onClose, onSaved }: AccountDialogProps) {
   const { toast } = useToast()
   const [form, setForm] = useState<AccountInput>(EMPTY)
-  const [show, setShow] = useState({ password: false, totp: false, app: false, graph: false })
+  const [show, setShow] = useState({
+    password: false,
+    totp: false,
+    app: false,
+    graph: false,
+    clientId: false,
+    refresh: false,
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [verify, setVerify] = useState<{ state: 'idle' | 'busy' | 'ok' | 'fail'; message: string }>({
@@ -68,7 +77,7 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
     setError('')
     setShowAdvanced(false)
     setVerify({ state: 'idle', message: '' })
-    setShow({ password: false, totp: false, app: false, graph: false })
+    setShow({ password: false, totp: false, app: false, graph: false, clientId: false, refresh: false })
     if (account) {
       setForm({
         email: account.email,
@@ -77,6 +86,8 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
         totpSecret: account.hasTotp ? MASK : '',
         appPassword: account.hasAppPassword ? MASK : '',
         graphToken: account.hasGraphToken ? MASK : '',
+        graphClientId: account.graphClientId ? MASK : '',
+        graphRefreshToken: account.hasGraphRefreshToken ? MASK : '',
         note: account.note,
         imapHost: account.imapHost ?? '',
         imapPort: account.imapPort ?? 0,
@@ -98,7 +109,10 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
     : Boolean(
         (form.password.trim() && form.password !== MASK) ||
           (form.appPassword.trim() && form.appPassword !== MASK) ||
-          (isOutlook && form.graphToken?.trim() && form.graphToken !== MASK),
+          (isOutlook &&
+            ((form.graphToken?.trim() && form.graphToken !== MASK) ||
+              (form.graphClientId?.trim() && form.graphClientId !== MASK &&
+                form.graphRefreshToken?.trim() && form.graphRefreshToken !== MASK))),
       )
   const canSave = emailValid && (editing || hasCredential)
 
@@ -271,21 +285,50 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
           </div>
 
           {isOutlook && (
-            <SecretField
-              id="graph"
-              label="Microsoft Graph 访问令牌（可选）"
-              value={form.graphToken ?? ''}
-              onChange={set('graphToken')}
-              visible={show.graph}
-              onToggle={() => setShow((s) => ({ ...s, graph: !s.graph }))}
-              onCopy={() => copy(form.graphToken ?? '', 'Graph 令牌')}
-              disabled={busy}
-              hint={
-                editing
-                  ? '保持掩码则不修改；填写后 Outlook 走 Graph 取件（含收件箱/垃圾邮件/已删除）'
-                  : '填写后 Outlook 走 Graph 取件；留空则用 IMAP 账号密码/应用密码'
-              }
-            />
+            <div className="space-y-2 rounded-lg border border-border bg-muted/25 p-2.5">
+              <p className="text-[10.5px] font-medium text-muted-foreground">
+                Microsoft Graph（OAuth 刷新令牌，推荐）
+              </p>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <SecretField
+                  id="graph-client"
+                  label="Client ID"
+                  value={form.graphClientId ?? ''}
+                  onChange={set('graphClientId')}
+                  visible={show.clientId}
+                  onToggle={() => setShow((s) => ({ ...s, clientId: !s.clientId }))}
+                  onCopy={() => copy(form.graphClientId ?? '', 'Client ID')}
+                  disabled={busy}
+                  hint="Azure 应用注册的应用程序(客户端) ID"
+                />
+                <SecretField
+                  id="graph-refresh"
+                  label="Refresh Token"
+                  value={form.graphRefreshToken ?? ''}
+                  onChange={set('graphRefreshToken')}
+                  visible={show.refresh}
+                  onToggle={() => setShow((s) => ({ ...s, refresh: !s.refresh }))}
+                  onCopy={() => copy(form.graphRefreshToken ?? '', 'Refresh Token')}
+                  disabled={busy}
+                  hint="访问令牌过期时自动刷新"
+                />
+              </div>
+              <SecretField
+                id="graph"
+                label="访问令牌 Access Token（可选，无刷新令牌时使用）"
+                value={form.graphToken ?? ''}
+                onChange={set('graphToken')}
+                visible={show.graph}
+                onToggle={() => setShow((s) => ({ ...s, graph: !s.graph }))}
+                onCopy={() => copy(form.graphToken ?? '', 'Graph 令牌')}
+                disabled={busy}
+                hint={
+                  editing
+                    ? '保持掩码则不修改；三种 Graph 凭据填任意一种即可走 Graph 取件'
+                    : '填写 Client ID + Refresh Token 最稳；都没有时用 IMAP 账号密码/应用密码'
+                }
+              />
+            </div>
           )}
 
           <div className="space-y-1">
@@ -337,7 +380,12 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
                   onClick={runVerify}
                   disabled={
                     verify.state === 'busy' ||
-                    !(account?.hasAppPassword || account?.hasGraphToken || account?.hasPassword)
+                    !(
+                      account?.hasAppPassword ||
+                      account?.hasGraphToken ||
+                      account?.hasGraphRefreshToken ||
+                      account?.hasPassword
+                    )
                   }
                 >
                   {verify.state === 'busy' ? (
