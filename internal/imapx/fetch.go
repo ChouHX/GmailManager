@@ -54,12 +54,13 @@ type Credentials struct {
 	Secret string
 	// Provider selects IMAP hosts and folder names. Empty means Gmail.
 	Provider provider.Key
-	// GraphToken / GraphClientID+GraphRefreshToken switch Outlook accounts to
-	// the Microsoft Graph transport. A refresh token is exchanged for a short
-	// lived access token on demand (preferred), a static token is used as is.
-	GraphToken        string
-	GraphClientID     string
-	GraphRefreshToken string
+	// GraphToken switches Outlook accounts to the Microsoft Graph transport
+	// (a static access token).
+	GraphToken string
+	// OAuthClientID + OAuthRefreshToken authenticate Outlook IMAP with XOAUTH2:
+	// the refresh token is exchanged for a short lived access token on demand.
+	OAuthClientID     string
+	OAuthRefreshToken string
 	// Host / Port override the provider defaults when set.
 	Host string
 	Port int
@@ -86,17 +87,20 @@ type Config struct {
 	// GraphTenant is the Microsoft identity tenant: "common" works for both
 	// personal (outlook.com) and work/school accounts.
 	GraphTenant string
-	// GraphOnRefresh is called when Microsoft rotates the refresh token, so the
+	// OAuthOnRefresh is called when Microsoft rotates the refresh token, so the
 	// caller can persist the new one.
-	GraphOnRefresh func(email, refreshToken string)
+	OAuthOnRefresh func(email, refreshToken string)
 }
 
 // HasGraph reports whether credentials should be fetched over Graph.
 func (c Credentials) HasGraph() bool {
-	if strings.TrimSpace(c.GraphToken) != "" {
-		return true
-	}
-	return strings.TrimSpace(c.GraphClientID) != "" && strings.TrimSpace(c.GraphRefreshToken) != ""
+	return strings.TrimSpace(c.GraphToken) != ""
+}
+
+// HasOAuth reports whether the mailbox authenticates over IMAP with XOAUTH2
+// using an OAuth client id + refresh token (the usual Outlook pool layout).
+func (c Credentials) HasOAuth() bool {
+	return strings.TrimSpace(c.OAuthClientID) != "" && strings.TrimSpace(c.OAuthRefreshToken) != ""
 }
 
 // Fetcher connects to IMAP servers (and Microsoft Graph for Outlook).
@@ -376,21 +380,106 @@ func (s *session) close() {
 }
 
 // open connects, authenticates and returns a session. The context stays alive
-// until the session is closed.
+// until the session is closed. Transient network failures (Outlook closes or
+// stalls connections while throttling) are retried a couple of times.
 func (f *Fetcher) open(ctx context.Context, cred Credentials, timeout time.Duration) (*session, error) {
+	const attempts = 4
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
+			}
+		}
+		s, err := f.openOnce(ctx, cred, timeout)
+		if err == nil {
+			return s, nil
+		}
+		lastErr = err
+		if !transientConnErr(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// transientConnErr reports whether an IMAP error is worth retrying: dropped or
+// stalled connections, not bad credentials.
+func transientConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"connection closed", "connection reset", "broken pipe", "unexpected eof",
+		"i/o timeout", "timeout", "eof", "connection refused by server", "server closed",
+		// Outlook returns this while throttling or when the mailbox session is
+		// temporarily unavailable; a retry usually succeeds.
+		"authenticated but not connected", "mailbox is not available", "temporarily unavailable",
+		"try again later", "too many connections",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// openOnce performs a single connect + authenticate attempt.
+func (f *Fetcher) openOnce(ctx context.Context, cred Credentials, timeout time.Duration) (*session, error) {
 	sctx, cancel := context.WithTimeout(ctx, timeout)
 	c, host, err := f.dial(sctx, cred)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	if err := c.Login(cred.Email, cred.Secret); err != nil {
+	if cred.HasOAuth() {
+		token, err := f.imapAccessToken(sctx, cred, false)
+		if err != nil {
+			c.Logout()
+			c.Terminate()
+			cancel()
+			return nil, err
+		}
+		if err := c.Authenticate(newXOAuth2Client(cred.Email, token)); err != nil {
+			c.Logout()
+			c.Terminate()
+			cancel()
+			// Transient server answers (throttling, "not connected") are retried
+			// by open(); only translate the permanent ones here.
+			if transientConnErr(err) {
+				return nil, err
+			}
+			return nil, friendlyXOAuthErr(err)
+		}
+	} else if err := c.Login(cred.Email, cred.Secret); err != nil {
 		c.Logout()
 		c.Terminate()
 		cancel()
+		if transientConnErr(err) {
+			return nil, err
+		}
 		return nil, friendlyLoginErr(err)
 	}
 	return &session{c: c, cred: cred, host: host, cancel: cancel}, nil
+}
+
+// friendlyXOAuthErr turns an XOAUTH2 failure into a readable message.
+func friendlyXOAuthErr(err error) error {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "authenticated but not connected"), strings.Contains(msg, "not available"):
+		return errors.New("Outlook 暂时无法连接该邮箱（服务端限流或临时故障，请稍后重试）")
+	case strings.Contains(msg, "invalid credentials"), strings.Contains(msg, "authenticate failed"),
+		strings.Contains(msg, "authentication failed"), strings.Contains(msg, "invalid"):
+		return errors.New("OAuth 登录失败：访问令牌无效或缺少 IMAP.AccessAsUser.All 权限")
+	case strings.Contains(msg, "too many"):
+		return errors.New("OAuth 登录失败：尝试次数过多，请稍后再试")
+	default:
+		return fmt.Errorf("OAuth 登录失败：%w", err)
+	}
 }
 
 // Verify logs in and selects INBOX, closing the connection afterwards.
@@ -844,7 +933,9 @@ func (f *Fetcher) Message(ctx context.Context, cred Credentials, mailbox string,
 	if detail.Snippet == "" {
 		detail.Snippet = makeSnippet(detail.Text)
 	}
-	detail.Codes = findCodes(detail.Subject, detail.Text, detail.HTML, string(raw))
+	// Codes come from the readable text only: raw HTML is full of hex colours
+	// and CSS numbers that look like 6-digit codes.
+	detail.Codes = findCodes(detail.Subject, detail.Text, string(raw))
 	return detail, nil
 }
 

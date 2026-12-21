@@ -73,20 +73,29 @@ func (f *Fetcher) graphTokenURL() string {
 	return base + "/" + f.graphTenant() + "/oauth2/v2.0/token"
 }
 
-// tokenCache keeps access tokens derived from refresh tokens until they expire.
+// tokenCacheEntry is a cached access token with its expiry.
 type tokenCacheEntry struct {
 	token  string
 	expiry time.Time
 }
 
-// refreshToken exchanges a refresh token for an access token. It returns the
-// access token, the (possibly rotated) refresh token and its lifetime.
-func (f *Fetcher) refreshAccessToken(ctx context.Context, cred Credentials) (string, string, time.Duration, error) {
+// imapScopes are the OAuth scopes requested for IMAP XOAUTH2. Personal
+// (outlook.com / hotmail.com) app registrations live on outlook.office.com;
+// work/school tenants use outlook.office365.com.
+var imapScopes = []string{
+	"https://outlook.office.com/.default offline_access",
+	"https://outlook.office365.com/.default offline_access",
+}
+
+// exchangeRefreshToken trades a refresh token for an access token using one
+// scope string. It returns the access token, the (possibly rotated) refresh
+// token and its lifetime.
+func (f *Fetcher) exchangeRefreshToken(ctx context.Context, clientID, refreshToken, scope string) (string, string, time.Duration, error) {
 	form := url.Values{}
-	form.Set("client_id", strings.TrimSpace(cred.GraphClientID))
+	form.Set("client_id", strings.TrimSpace(clientID))
 	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", strings.TrimSpace(cred.GraphRefreshToken))
-	form.Set("scope", "https://graph.microsoft.com/.default offline_access")
+	form.Set("refresh_token", strings.TrimSpace(refreshToken))
+	form.Set("scope", scope)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.graphTokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
@@ -97,7 +106,7 @@ func (f *Fetcher) refreshAccessToken(ctx context.Context, cred Credentials) (str
 
 	res, err := f.graphHTTP().Do(req)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("Graph 令牌刷新失败: %w", err)
+		return "", "", 0, fmt.Errorf("OAuth 令牌刷新失败: %w", err)
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -110,9 +119,9 @@ func (f *Fetcher) refreshAccessToken(ctx context.Context, cred Credentials) (str
 			ErrorDescription string `json:"error_description"`
 		}
 		if json.Unmarshal(body, &parsed) == nil && parsed.Error != "" {
-			return "", "", 0, fmt.Errorf("Graph 令牌刷新失败 (%s): %s", parsed.Error, parsed.ErrorDescription)
+			return "", "", 0, &oauthError{Code: parsed.Error, Description: parsed.ErrorDescription}
 		}
-		return "", "", 0, fmt.Errorf("Graph 令牌刷新失败 (%d)", res.StatusCode)
+		return "", "", 0, fmt.Errorf("OAuth 令牌刷新失败 (%d)", res.StatusCode)
 	}
 	var tok struct {
 		AccessToken  string `json:"access_token"`
@@ -123,11 +132,11 @@ func (f *Fetcher) refreshAccessToken(ctx context.Context, cred Credentials) (str
 		return "", "", 0, fmt.Errorf("解析令牌响应失败: %w", err)
 	}
 	if tok.AccessToken == "" {
-		return "", "", 0, errors.New("Graph 令牌刷新失败: 响应中没有 access_token")
+		return "", "", 0, errors.New("OAuth 令牌刷新失败: 响应中没有 access_token")
 	}
 	next := tok.RefreshToken
 	if next == "" {
-		next = cred.GraphRefreshToken
+		next = refreshToken
 	}
 	ttl := time.Duration(tok.ExpiresIn) * time.Second
 	if ttl <= 0 {
@@ -136,16 +145,27 @@ func (f *Fetcher) refreshAccessToken(ctx context.Context, cred Credentials) (str
 	return tok.AccessToken, next, ttl, nil
 }
 
-// graphAccessToken returns a usable access token for the credentials: a static
-// token wins, otherwise the refresh token is exchanged and cached.
-func (f *Fetcher) graphAccessToken(ctx context.Context, cred Credentials, force bool) (string, error) {
-	if t := strings.TrimSpace(cred.GraphToken); t != "" {
-		return t, nil
+// oauthError is a structured error from the Microsoft identity endpoint.
+type oauthError struct {
+	Code        string
+	Description string
+}
+
+func (e *oauthError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("OAuth 令牌刷新失败 (%s): %s", e.Code, e.Description)
 	}
-	if strings.TrimSpace(cred.GraphClientID) == "" || strings.TrimSpace(cred.GraphRefreshToken) == "" {
-		return "", errors.New("该账号未配置 Graph 访问令牌或 Client ID + Refresh Token")
+	return fmt.Sprintf("OAuth 令牌刷新失败 (%s)", e.Code)
+}
+
+// imapAccessToken returns an access token for IMAP XOAUTH2, refreshing and
+// caching it as needed. The scope list is tried in order: personal accounts
+// accept outlook.office.com, work/school tenants only outlook.office365.com.
+func (f *Fetcher) imapAccessToken(ctx context.Context, cred Credentials, force bool) (string, error) {
+	if !cred.HasOAuth() {
+		return "", errors.New("该账号未配置 Client ID + Refresh Token")
 	}
-	key := strings.TrimSpace(cred.GraphClientID) + "|" + strings.TrimSpace(cred.GraphRefreshToken)
+	key := "imap|" + strings.TrimSpace(cred.OAuthClientID) + "|" + strings.TrimSpace(cred.OAuthRefreshToken)
 	f.tokenMu.Lock()
 	if !force && f.tokens != nil {
 		if e, ok := f.tokens[key]; ok && time.Now().Before(e.expiry) {
@@ -155,23 +175,36 @@ func (f *Fetcher) graphAccessToken(ctx context.Context, cred Credentials, force 
 	}
 	f.tokenMu.Unlock()
 
-	token, nextRefresh, ttl, err := f.refreshAccessToken(ctx, cred)
-	if err != nil {
-		return "", err
+	var lastErr error
+	for _, scope := range imapScopes {
+		token, nextRefresh, ttl, err := f.exchangeRefreshToken(ctx, cred.OAuthClientID, cred.OAuthRefreshToken, scope)
+		if err != nil {
+			lastErr = err
+			// invalid_scope means this audience is not valid for the app
+			// registration: try the next one.
+			if oe, ok := err.(*oauthError); ok && oe.Code == "invalid_scope" {
+				continue
+			}
+			return "", err
+		}
+		// Microsoft may rotate the refresh token; persist it before caching.
+		if nextRefresh != cred.OAuthRefreshToken && f.cfg.OAuthOnRefresh != nil {
+			f.cfg.OAuthOnRefresh(cred.Email, nextRefresh)
+			key = "imap|" + strings.TrimSpace(cred.OAuthClientID) + "|" + strings.TrimSpace(nextRefresh)
+		}
+		f.tokenMu.Lock()
+		if f.tokens == nil {
+			f.tokens = map[string]tokenCacheEntry{}
+		}
+		// Refresh slightly early so an in-flight request never uses a dead token.
+		f.tokens[key] = tokenCacheEntry{token: token, expiry: time.Now().Add(ttl - time.Minute)}
+		f.tokenMu.Unlock()
+		return token, nil
 	}
-	// Microsoft may rotate the refresh token; persist it before caching.
-	if nextRefresh != cred.GraphRefreshToken && f.cfg.GraphOnRefresh != nil {
-		f.cfg.GraphOnRefresh(cred.Email, nextRefresh)
-		key = strings.TrimSpace(cred.GraphClientID) + "|" + strings.TrimSpace(nextRefresh)
+	if lastErr == nil {
+		lastErr = errors.New("OAuth 令牌刷新失败")
 	}
-	f.tokenMu.Lock()
-	if f.tokens == nil {
-		f.tokens = map[string]tokenCacheEntry{}
-	}
-	// Refresh slightly early so an in-flight request never uses a dead token.
-	f.tokens[key] = tokenCacheEntry{token: token, expiry: time.Now().Add(ttl - time.Minute)}
-	f.tokenMu.Unlock()
-	return token, nil
+	return "", lastErr
 }
 
 // graphHTTP builds a client honoring the configured timeout and proxy.
@@ -255,8 +288,8 @@ func graphError(status int, body []byte) error {
 	return fmt.Errorf("Graph 请求失败 (%d)", status)
 }
 
-// graphDo issues one authenticated GET request and decodes the JSON response.
-// A 401 triggers one token refresh retry when a refresh token is available.
+// graphDo issues one authenticated GET request with the static Graph token and
+// decodes the JSON response.
 func (f *Fetcher) graphDo(ctx context.Context, cred Credentials, path string, q url.Values, out any) error {
 	u := f.graphBase() + path
 	if len(q) > 0 {
@@ -283,24 +316,13 @@ func (f *Fetcher) graphDo(ctx context.Context, cred Credentials, path string, q 
 		return res.StatusCode, body, nil
 	}
 
-	token, err := f.graphAccessToken(ctx, cred, false)
-	if err != nil {
-		return err
+	token := strings.TrimSpace(cred.GraphToken)
+	if token == "" {
+		return errors.New("该账号未配置 Graph 访问令牌")
 	}
 	status, body, err := attempt(token)
 	if err != nil {
 		return err
-	}
-	if status == http.StatusUnauthorized && strings.TrimSpace(cred.GraphToken) == "" {
-		// Cached token died early: refresh once and retry.
-		token, err = f.graphAccessToken(ctx, cred, true)
-		if err != nil {
-			return err
-		}
-		status, body, err = attempt(token)
-		if err != nil {
-			return err
-		}
 	}
 	if status < 200 || status >= 300 {
 		return graphError(status, body)

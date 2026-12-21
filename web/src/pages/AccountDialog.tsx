@@ -287,7 +287,7 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
           {isOutlook && (
             <div className="space-y-2 rounded-lg border border-border bg-muted/25 p-2.5">
               <p className="text-[10.5px] font-medium text-muted-foreground">
-                Microsoft Graph（OAuth 刷新令牌，推荐）
+                Outlook OAuth（Client ID + Refresh Token，IMAP XOAUTH2）
               </p>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <SecretField
@@ -310,12 +310,12 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
                   onToggle={() => setShow((s) => ({ ...s, refresh: !s.refresh }))}
                   onCopy={() => copy(form.graphRefreshToken ?? '', 'Refresh Token')}
                   disabled={busy}
-                  hint="访问令牌过期时自动刷新"
+                  hint="用于换取 IMAP 访问令牌，过期自动刷新"
                 />
               </div>
               <SecretField
                 id="graph"
-                label="访问令牌 Access Token（可选，无刷新令牌时使用）"
+                label="Graph 访问令牌（可选，走 Microsoft Graph 取件）"
                 value={form.graphToken ?? ''}
                 onChange={set('graphToken')}
                 visible={show.graph}
@@ -324,8 +324,8 @@ export function AccountDialog({ open, account, provider, onClose, onSaved }: Acc
                 disabled={busy}
                 hint={
                   editing
-                    ? '保持掩码则不修改；三种 Graph 凭据填任意一种即可走 Graph 取件'
-                    : '填写 Client ID + Refresh Token 最稳；都没有时用 IMAP 账号密码/应用密码'
+                    ? '保持掩码则不修改；Client ID + Refresh Token 走 IMAP XOAUTH2，仅填访问令牌走 Graph'
+                    : '推荐 Client ID + Refresh Token（IMAP XOAUTH2）；都没有时用 IMAP 账号密码/应用密码'
                 }
               />
             </div>

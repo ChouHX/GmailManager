@@ -113,8 +113,8 @@ export function SettingsPage() {
           </Note>
           <Note icon={<KeyRound className="size-3" />} title="按服务商取件">
             Gmail 使用 16 位应用专用密码（需先开启两步验证）；Outlook 可用 IMAP 账号密码/应用密码，
-            或填写 Microsoft Graph Client ID + Refresh Token（自动刷新访问令牌）走 Graph 取件；
-            GMX / mail.com / WEB.DE 使用账号密码。
+            或填写 Client ID + Refresh Token 走 IMAP XOAUTH2（访问令牌自动刷新，轮换后的 refresh token 自动写回），
+            也可只填 Graph 访问令牌走 Microsoft Graph；GMX / mail.com / WEB.DE 使用账号密码。
             账号管理页按服务商分标签，导入格式分别为
             <code className="mx-1 font-mono text-[10.5px]">邮箱----密码----2FA----应用密码</code>
             与 <code className="mx-1 font-mono text-[10.5px]">邮箱----密码</code>。
@@ -143,7 +143,7 @@ alice@gmail.com----MyPass123!----JBSWY3DPEHPK3PXP----abcd efgh ijkl mnop
 # Outlook（IMAP 账号密码）
 someone@outlook.com----accountpass
 
-# Outlook（Graph OAuth：账号----密码----ClientID----RefreshToken）
+# Outlook（OAuth：账号----密码----ClientID----RefreshToken，走 IMAP XOAUTH2）
 oauth@outlook.com----accountpass----00000000-0000-0000-0000-000000000000----M.R3_BAY.xxxxx
 
 # GMX / mail.com / WEB.DE（账号密码）

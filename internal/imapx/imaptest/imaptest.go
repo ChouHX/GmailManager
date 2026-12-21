@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -16,6 +17,7 @@ import (
 	"github.com/emersion/go-imap/backend/backendutil"
 	"github.com/emersion/go-imap/server"
 	"github.com/emersion/go-message/textproto"
+	"github.com/emersion/go-sasl"
 )
 
 var crlfcrlf = []byte{13, 10, 13, 10}
@@ -46,6 +48,48 @@ type Server struct {
 	be       *backendImpl
 }
 
+// XOAuth2 describes an extra XOAUTH2 login accepted by the test server
+// (the Outlook / Gmail OAuth2 IMAP flow).
+type XOAuth2 struct {
+	Username string
+	Token    string
+}
+
+// xoauth2Server validates the XOAUTH2 initial response:
+// base64("user=<email>\x01auth=Bearer <token>\x01\x01").
+type xoauth2Server struct {
+	conn     server.Conn
+	be       *backendImpl
+	username string
+	token    string
+	failed   bool
+}
+
+func (a *xoauth2Server) Next(response []byte) ([]byte, bool, error) {
+	if a.failed {
+		return nil, false, errors.New("invalid credentials")
+	}
+	var user, token string
+	for _, part := range strings.Split(string(response), "\x01") {
+		switch {
+		case strings.HasPrefix(part, "user="):
+			user = strings.TrimPrefix(part, "user=")
+		case strings.HasPrefix(part, "auth=Bearer "):
+			token = strings.TrimPrefix(part, "auth=Bearer ")
+		}
+	}
+	if user == a.username && token == a.token {
+		if u, ok := a.be.users[user]; ok {
+			a.conn.Context().User = u
+			return nil, true, nil
+		}
+	}
+	a.failed = true
+	// Per the XOAUTH2 spec the server answers with a JSON error challenge and
+	// waits for an empty response before failing the command.
+	return []byte(`{"status":"invalid_token","schemes":"bearer"}`), false, nil
+}
+
 // AddUser registers an extra login that shares the same mailboxes.
 func (s *Server) AddUser(username, password string) {
 	s.be.users[username] = &user{name: username, password: password, boxes: s.be.users[s.Username].boxes}
@@ -56,6 +100,17 @@ func (s *Server) Close() error { return s.srv.Close() }
 
 // Start boots a server on a random loopback port.
 func Start(username, password string, boxes []*Mailbox) (*Server, error) {
+	return start(username, password, boxes, nil)
+}
+
+// StartXOAuth2 boots a server that additionally accepts AUTHENTICATE XOAUTH2
+// with the given access token. The mechanism must be registered before the
+// server starts serving, hence a separate constructor.
+func StartXOAuth2(username, password string, boxes []*Mailbox, xo *XOAuth2) (*Server, error) {
+	return start(username, password, boxes, xo)
+}
+
+func start(username, password string, boxes []*Mailbox, xo *XOAuth2) (*Server, error) {
 	u := &user{name: username, password: password, boxes: boxes}
 	be := &backendImpl{users: map[string]*user{username: u}}
 	srv := server.New(be)
@@ -63,6 +118,12 @@ func Start(username, password string, boxes []*Mailbox) (*Server, error) {
 	// go-imap logs disconnects through Server.ErrorLog without a nil check, so
 	// a nil logger would panic on abrupt client closes. Discard instead.
 	srv.ErrorLog = log.New(io.Discard, "", 0)
+	if xo != nil {
+		x := *xo
+		srv.EnableAuth("XOAUTH2", func(conn server.Conn) sasl.Server {
+			return &xoauth2Server{conn: conn, be: be, username: x.Username, token: x.Token}
+		})
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err

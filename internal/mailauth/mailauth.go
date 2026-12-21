@@ -28,9 +28,9 @@ func Resolve(box *secret.Box, a store.Account) (imapx.Credentials, error) {
 		Host:     a.IMAPHost,
 		Port:     a.IMAPPort,
 	}
-	// Outlook with Graph credentials: fetch through Microsoft Graph, no IMAP
-	// password needed. A client id + refresh token pair is preferred because
-	// the access token is then refreshed automatically.
+	// Outlook: a static Graph access token switches to the Graph transport; a
+	// client id + refresh token pair authenticates IMAP with XOAUTH2 (the
+	// usual pool layout 账号----密码----ClientID----RefreshToken).
 	if key == provider.Outlook {
 		token, err := box.Decrypt(a.GraphToken)
 		if err != nil {
@@ -45,9 +45,9 @@ func Resolve(box *secret.Box, a store.Account) (imapx.Credentials, error) {
 			return imapx.Credentials{}, err
 		}
 		cred.GraphToken = strings.TrimSpace(token)
-		cred.GraphClientID = strings.TrimSpace(clientID)
-		cred.GraphRefreshToken = strings.TrimSpace(refresh)
-		if cred.HasGraph() {
+		cred.OAuthClientID = strings.TrimSpace(clientID)
+		cred.OAuthRefreshToken = strings.TrimSpace(refresh)
+		if cred.HasGraph() || cred.HasOAuth() {
 			return cred, nil
 		}
 	}

@@ -939,11 +939,12 @@ function IconAction({
   )
 }
 
-/** The credential a provider actually uses for IMAP/Graph authentication. */
+/** The credential a provider actually uses for authentication. */
 function primarySecret(row: Account): string {
   if (row.provider === 'gmail') return row.appPassword
+  if (row.provider === 'outlook' && row.hasPassword) return row.password
   if (row.provider === 'outlook' && row.hasGraphRefreshToken) return row.graphRefreshToken
-  if (row.provider === 'outlook' && row.hasGraphToken && !row.hasPassword) return row.graphToken
+  if (row.provider === 'outlook' && row.hasGraphToken) return row.graphToken
   return row.password
 }
 

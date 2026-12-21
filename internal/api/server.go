@@ -62,14 +62,14 @@ func New(cfg config.Config, st *store.Store, box *secret.Box, assets http.Handle
 			GraphTenant: cfg.GraphTenant,
 			// Rotated refresh tokens (Microsoft may reissue them) are written
 			// back so the next run keeps working.
-			GraphOnRefresh: func(email, refreshToken string) {
+			OAuthOnRefresh: func(email, refreshToken string) {
 				enc, err := box.Encrypt(strings.TrimSpace(refreshToken))
 				if err != nil {
-					log.Printf("graph: cannot encrypt rotated refresh token for %s: %v", email, err)
+					log.Printf("oauth: cannot encrypt rotated refresh token for %s: %v", email, err)
 					return
 				}
 				if err := st.SetGraphRefreshToken(context.Background(), email, enc); err != nil {
-					log.Printf("graph: cannot persist rotated refresh token for %s: %v", email, err)
+					log.Printf("oauth: cannot persist rotated refresh token for %s: %v", email, err)
 				}
 			},
 		}),

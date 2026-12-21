@@ -36,8 +36,11 @@ func TestResolveOutlookOAuthPair(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if !cred.HasGraph() || cred.GraphClientID != "client-1" || cred.GraphRefreshToken != "refresh-1" {
+	if !cred.HasOAuth() || cred.OAuthClientID != "client-1" || cred.OAuthRefreshToken != "refresh-1" {
 		t.Fatalf("unexpected credentials: %+v", cred)
+	}
+	if cred.HasGraph() {
+		t.Fatalf("an OAuth pair must not be reported as Graph: %+v", cred)
 	}
 	if !HasGraphToken(acc) {
 		t.Fatal("HasGraphToken should be true for an OAuth pair")
